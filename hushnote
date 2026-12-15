@@ -26,6 +26,9 @@ export SUMMARIZER="${SUMMARIZER:-ollama}"
 export CLAUDE_MODEL="${CLAUDE_MODEL:-haiku}"   # Claude model alias for the claude backend
 export CLAUDE_BIN="${CLAUDE_BIN:-claude}"       # Claude CLI executable
 export SUMMARY_REVIEW="${SUMMARY_REVIEW:-1}"    # 0 = skip the review pass (claude backend)
+# Obsidian: when set, the day's daily note is read as your notes, and each summary is written to the vault
+export OBSIDIAN_VAULT="${OBSIDIAN_VAULT:-}"
+export OBSIDIAN_MEETINGS_DIR="${OBSIDIAN_MEETINGS_DIR:-Meetings}"
 PROCESS_TIMEOUT="${PROCESS_TIMEOUT:-7200}"  # Max seconds for process/process-last (default: 2h)
 TRIM_NOISE_DB="${TRIM_NOISE_DB:--35}"       # dB threshold for silence detection (default: -35)
 TRIM_MIN_SILENCE="${TRIM_MIN_SILENCE:-60}"  # Minimum silence duration in seconds (default: 60)
@@ -61,6 +64,7 @@ Commands:
     status             Show status of all recordings (what needs processing)
     catchup            Process all unfinished recordings and run post-summary hook
     watch              Listen for Meet/Zoom/Teams calls and offer to record (see README)
+    notes              Open today's Obsidian daily note (--print to show it, --date YYYYMMDD)
 
 Options:
     -d, --duration SEC  Recording duration in seconds (default: manual stop with Ctrl+C)
@@ -88,6 +92,8 @@ Environment Variables:
     CLAUDE_MODEL        Claude model alias for SUMMARIZER=claude (default: haiku)
     CLAUDE_BIN          Claude CLI executable (default: claude)
     SUMMARY_REVIEW      Set to 0 to skip the review pass with SUMMARIZER=claude (default: 1)
+    OBSIDIAN_VAULT      Obsidian vault folder: reads the meeting day's daily note and saves summaries there
+    OBSIDIAN_MEETINGS_DIR  Folder inside the vault for meeting notes (default: Meetings)
     HF_TOKEN           HuggingFace API token (for speaker diarization)
     PROCESS_TIMEOUT     Max seconds for process/process-last before auto-kill (default: 7200)
     TRIM_NOISE_DB       Silence threshold in dB for tail trimming (default: -35)
@@ -339,6 +345,12 @@ summarize_meeting() {
         local notes_file
         notes_file="$(dirname "$transcription_file")/notes.md"
         [ -f "$notes_file" ] && cmd+=(--notes "$notes_file")
+        if [ -n "$OBSIDIAN_VAULT" ]; then
+            # The meeting day's Obsidian daily note (date comes from the meeting_YYYYMMDD_HHMMSS name)
+            local daily_note
+            daily_note=$("$PYTHON" "${SCRIPT_DIR}/obsidian.py" daily --date "$(basename "$base")" 2>/dev/null) || daily_note=""
+            [ -n "$daily_note" ] && cmd+=(--notes "$daily_note") && log_info "Reading daily note: $(basename "$daily_note")"
+        fi
         local meta_file="${base}_metadata.json"
         if [ -f "$meta_file" ]; then
             local meeting_title
@@ -351,8 +363,29 @@ summarize_meeting() {
 
     if [ -f "$output" ]; then
         log_success "Summary complete: $output"
+        export_to_obsidian "$output" "$base" "$format"
         echo "$output"
     fi
+}
+
+# Copy a finished summary into the Obsidian vault. Never fails the pipeline.
+export_to_obsidian() {
+    local summary_file="$1" base="$2" format="$3"
+    [ -n "$OBSIDIAN_VAULT" ] && [ "$format" = "md" ] || return 0
+
+    local title=""
+    if [ -f "${base}_metadata.json" ]; then
+        title=$(sed -n 's/.*"title": *"\(.*\)".*/\1/p' "${base}_metadata.json" | head -1)
+    fi
+
+    local note
+    if note=$("$PYTHON" "${SCRIPT_DIR}/obsidian.py" export "$summary_file" \
+            --title "$title" --stamp "$(basename "$base")" --transcript "${base}.txt" 2>&1); then
+        log_success "Obsidian note: $note"
+    else
+        log_warn "Could not write to Obsidian: $note"
+    fi
+    return 0
 }
 
 full_workflow() {
@@ -1401,6 +1434,11 @@ main() {
     case "$command" in
         record)
             record_meeting "$@"
+            ;;
+        notes)
+            local notes_python="$PYTHON"
+            [ -x "$notes_python" ] || notes_python="python3"
+            exec "$notes_python" "${SCRIPT_DIR}/obsidian.py" open "$@"
             ;;
         watch)
             # Stdlib-only helper; fall back to system python if the venv is not built yet

@@ -135,6 +135,20 @@ class SummarizeTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("CLAUDE_BIN", proc.stderr)
 
+    def test_several_notes_files_are_labelled_and_capped(self):
+        txt = make_meeting(self.tmp)
+        daily = self.tmp / "Tue 15 Dec, '26.md"
+        daily.write_text("- ship friday\n" + "x" * 20000)
+        mine = self._notes("decide vendor")
+        proc, out = self.run_cli(txt, "--notes", str(daily), "--notes", str(mine))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        draft = self.prompts()[0]
+        self.assertIn("[Tue 15 Dec, '26]", draft)
+        self.assertIn("[notes]", draft)
+        self.assertIn("decide vendor", draft)
+        self.assertIn("ignore the rest", draft)
+        self.assertLess(draft.count("x"), 12100)
+
     def _notes(self, text):
         p = self.tmp / "notes.md"
         p.write_text(text)

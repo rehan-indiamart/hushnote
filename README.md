@@ -198,8 +198,21 @@ It makes two calls:
    action items need a clear commitment, and shaky points are marked `(unclear)`.
 
 Put your own notes in `notes.md` inside the meeting folder before summarizing; they are treated as what mattered most.
+With an Obsidian vault configured (below), the meeting day's daily note is read too.
 The call runs with no tools, no MCP servers and no skills loaded, so the token cost is the transcript plus a short prompt.
 Token counts and cost for each call are printed to stderr.
+
+## Obsidian
+
+Set `OBSIDIAN_VAULT` to your vault folder in `.hushnoterc`:
+
+- **Your notes in.** With `SUMMARIZER=claude`, the daily note for the meeting's date is read as your notes. Its folder and date format
+  come from the vault's own daily-notes settings, so nothing else needs configuring. The whole note is sent (capped at 12,000
+  characters) and Claude is told to use only the parts that relate to the meeting. Notes can be free-form bullets.
+- **Notes out.** Each summary is also written to `<vault>/Meetings/YYYY-MM-DD HHMM Title.md` with frontmatter (`title`, `date`, `time`,
+  `type`, `tags`) and a `[[link]]` to the daily note, so it shows up in that note's backlinks. Re-running a meeting updates the same note;
+  a note HushNote did not write is never overwritten. Your daily note is never modified.
+- **`hushnote notes`** opens today's daily note in Obsidian (`--print` shows it, `--date YYYYMMDD` picks another day).
 
 ## Call watcher
 

@@ -76,7 +76,7 @@ Bullets.
 ## Action Items
 - [ ] Task (owner, deadline)
 ## Participants
-Names or roles, only if stated.
+Names of people who clearly took part, only if stated. Omit this section if unsure.
 
 Transcript:
 {transcript}
@@ -88,7 +88,8 @@ Edit rules:
 - Remove banter, greetings, tooling or connection chatter, repeated points and anything off-topic.
 - Remove or correct any claim that the source excerpts do not support. Do not add new topics.
 - Keep an action item only if someone clearly committed to it; make sure it has an owner when one is stated.
-- If something is plausible but unclear, keep it and append (unclear) rather than guessing.
+- If a discussion point or action item is plausible but unclear, keep it and append (unclear) rather than guessing.
+- In Participants keep only people who clearly took part; drop the section if unsure.
 - Keep the same sections and the (mm:ss) citations on bullets that have them.
 - Return only the final notes.
 
@@ -179,7 +180,25 @@ def meta_block(title: str) -> str:
 
 
 def notes_block(notes: str) -> str:
-    return f"\nThe user's own notes from the meeting:\n{notes.strip()}\n" if notes.strip() else ""
+    if not notes.strip():
+        return ""
+    return (
+        "\nThe user's own notes follow. A daily note covers the whole day, so use only the parts "
+        "that relate to this meeting and ignore the rest.\n"
+        f"<notes>\n{notes.strip()}\n</notes>\n"
+    )
+
+
+def read_notes(paths, limit: int = 12000) -> str:
+    """Join note files (labelled by file name), each capped so a huge note cannot blow up the prompt."""
+    parts = []
+    for path in paths or []:
+        p = Path(path)
+        if p.is_file():
+            text = p.read_text(errors="replace").strip()
+            if text:
+                parts.append(f"[{p.stem}]\n{text[:limit]}")
+    return "\n\n".join(parts)
 
 
 def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> str:
@@ -399,7 +418,8 @@ def main():
                        help=f"Claude model alias for the claude backend (default: {DEFAULT_CLAUDE_MODEL})")
     parser.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN") or "claude",
                        help="Claude CLI executable (default: claude)")
-    parser.add_argument("--notes", help="File with your own notes from the meeting (claude backend)")
+    parser.add_argument("--notes", action="append", default=[],
+                       help="File with your own notes (claude backend); repeat for several, e.g. a daily note")
     parser.add_argument("--title", default="", help="Meeting title (claude backend)")
     parser.add_argument("--no-review", action="store_true",
                        default=not env_flag("SUMMARY_REVIEW", True),
@@ -425,9 +445,7 @@ def main():
     # Generate summary
     try:
         if args.backend == "claude":
-            notes = ""
-            if args.notes and Path(args.notes).is_file():
-                notes = Path(args.notes).read_text()
+            notes = read_notes(args.notes)
             result = summarize_claude(
                 Path(args.transcription_file),
                 transcription,

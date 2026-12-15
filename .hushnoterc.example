@@ -85,3 +85,9 @@
 # Call watcher (hushnote watch): see README
 #WATCH_AUTO_STOP=0
 #WATCH_TITLE_REGEX='^Meet\b|Google Meet|\bZoom\b|Microsoft Teams|\bHuddle\b'
+
+# Obsidian vault: the meeting day's daily note is read as your notes (claude summarizer), and each
+# summary is written to <vault>/Meetings with frontmatter and a link to the daily note.
+# Folder and date format come from the vault's own daily-notes settings.
+#OBSIDIAN_VAULT="${HOME}/Documents/MyVault"
+#OBSIDIAN_MEETINGS_DIR=Meetings
