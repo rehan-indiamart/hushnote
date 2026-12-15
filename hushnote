@@ -35,6 +35,46 @@ TRIM_MIN_SILENCE="${TRIM_MIN_SILENCE:-60}"  # Minimum silence duration in second
 POST_SUMMARY_HOOK="${POST_SUMMARY_HOOK:-}"  # Script to run after summary is created; receives summary path as $1
 DEBUG="${DEBUG:-false}"
 PYTHON="${SCRIPT_DIR}/venv/bin/python3"
+# Stdlib-only helpers (log, Obsidian, watcher) run even before the venv is built
+HN_PY="$PYTHON"; [ -x "$HN_PY" ] || HN_PY="python3"
+
+# Daily log (see hnlog.py): small by design, never contains transcript, summary or notes text
+export HN_RUN="${HN_RUN:-$$}"                    # run id, shared with the Python helpers
+export HN_STEP="${HN_STEP:-main}"                # pipeline step that log lines are tagged with
+export HUSHNOTE_LOG_DIR="${HUSHNOTE_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/hushnote/logs}"
+export LOG_MAX_KB="${LOG_MAX_KB:-256}"           # past this a day's file keeps only WARN/ERROR/PERF/RUN
+export LOG_KEEP_DAYS="${LOG_KEEP_DAYS:-14}"      # older daily logs are deleted
+export HUSHNOTE_NOTIFY="${HUSHNOTE_NOTIFY:-1}"   # 0 turns off error notifications
+
+# hn_log LEVEL COMPONENT MESSAGE: append one line to today's log (best effort, same rules as hnlog.py)
+hn_log() {
+    local level="$1" comp="$2" msg="$3" day now size file max=$(( LOG_MAX_KB * 1024 ))
+    printf -v day '%(%Y-%m-%d)T' -1
+    file="${HUSHNOTE_LOG_DIR}/hushnote-${day}.log"
+    mkdir -p "$HUSHNOTE_LOG_DIR" 2>/dev/null || return 0
+    size=$(stat -c%s "$file" 2>/dev/null || echo 0)
+    if [ "$size" -ge $(( max * 2 )) ]; then
+        return 0
+    elif [ "$size" -ge "$max" ]; then
+        case "$level" in WARN|ERROR|PERF|RUN) ;; *) return 0 ;; esac
+    fi
+    msg="${msg//$'\n'/ }"
+    msg="${msg//$'\e'\[[0-9;]*m/}"
+    [ -e "$file" ] || { : > "$file" && chmod 600 "$file"; } 2>/dev/null
+    printf -v now '%(%Y-%m-%d %H:%M:%S)T' -1
+    printf '%s [r%s] %-5s %s %s\n' "$now" "$HN_RUN" "$level" "$comp" "${msg:0:500}" >> "$file" 2>/dev/null || true
+}
+
+# hn_notify TITLE BODY: desktop notification for failures (stays until dismissed)
+hn_notify() {
+    [ "$HUSHNOTE_NOTIFY" = "0" ] && return 0
+    command -v notify-send >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
+    notify-send --app-name=HushNote --urgency=critical "$1" "$2" >/dev/null 2>&1 || true
+}
+
+# Time a pipeline step: hn_step_start; ...; hn_step_perf NAME "extra=fields"
+hn_step_start() { HN_T0=$SECONDS; }
+hn_step_perf() { hn_log PERF "$1" "secs=$(( SECONDS - ${HN_T0:-$SECONDS} )) ${2:-}"; }
 
 # Colors for output
 RED='\033[0;31m'
@@ -64,6 +104,7 @@ Commands:
     status             Show status of all recordings (what needs processing)
     catchup            Process all unfinished recordings and run post-summary hook
     watch              Listen for Meet/Zoom/Teams calls and offer to record (see README)
+    log                Show today's log (also: log errors, log summary, log path)
     notes              Open today's Obsidian daily note (--print to show it, --date YYYYMMDD)
 
 Options:
@@ -92,6 +133,9 @@ Environment Variables:
     CLAUDE_MODEL        Claude model alias for SUMMARIZER=claude (default: haiku)
     CLAUDE_BIN          Claude CLI executable (default: claude)
     SUMMARY_REVIEW      Set to 0 to skip the review pass with SUMMARIZER=claude (default: 1)
+    LOG_MAX_KB          Per-day log size where only warnings, errors and timings are still written (default: 256)
+    LOG_KEEP_DAYS       Days of daily logs to keep (default: 14)
+    HUSHNOTE_NOTIFY     Set to 0 to turn off failure notifications (default: 1)
     OBSIDIAN_VAULT      Obsidian vault folder: reads the meeting day's daily note and saves summaries there
     OBSIDIAN_MEETINGS_DIR  Folder inside the vault for meeting notes (default: Meetings)
     HF_TOKEN           HuggingFace API token (for speaker diarization)
@@ -120,23 +164,28 @@ EOF
 }
 
 log_info() {
+    hn_log INFO "$HN_STEP" "$1"
     echo -e "${BLUE}[INFO]${NC} $1" >&2
 }
 
 log_success() {
+    hn_log INFO "$HN_STEP" "$1"
     echo -e "${GREEN}[SUCCESS]${NC} $1" >&2
 }
 
 log_error() {
+    hn_log ERROR "$HN_STEP" "$1"
     echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
 log_warn() {
+    hn_log WARN "$HN_STEP" "$1"
     echo -e "${YELLOW}[WARN]${NC} $1" >&2
 }
 
 log_debug() {
     if [ "$DEBUG" = "true" ]; then
+        hn_log DEBUG "$HN_STEP" "$1"
         echo -e "[DEBUG] $1" >&2
     fi
 }
@@ -163,6 +212,7 @@ check_dependencies() {
 }
 
 record_meeting() {
+    HN_STEP=record
     local duration=""
     local output_file=""
     local title=""
@@ -223,6 +273,8 @@ record_meeting() {
 }
 
 transcribe_meeting() {
+    HN_STEP=transcribe
+    hn_step_start
     local audio_file="$1"
     shift
 
@@ -280,6 +332,9 @@ transcribe_meeting() {
     eval $cmd
 
     if [ -f "$output" ]; then
+        local audio_s
+        audio_s=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$audio_file" 2>/dev/null | cut -d. -f1)
+        hn_step_perf transcribe "audio_s=${audio_s:-0} model=$model"
         log_success "Transcription complete: $output"
         echo "$output"
     else
@@ -289,6 +344,8 @@ transcribe_meeting() {
 }
 
 summarize_meeting() {
+    HN_STEP=summarize
+    hn_step_start
     local transcription_file="$1"
     shift
 
@@ -348,7 +405,7 @@ summarize_meeting() {
         if [ -n "$OBSIDIAN_VAULT" ]; then
             # The meeting day's Obsidian daily note (date comes from the meeting_YYYYMMDD_HHMMSS name)
             local daily_note
-            daily_note=$("$PYTHON" "${SCRIPT_DIR}/obsidian.py" daily --date "$(basename "$base")" 2>/dev/null) || daily_note=""
+            daily_note=$("$HN_PY" "${SCRIPT_DIR}/obsidian.py" daily --date "$(basename "$base")" 2>/dev/null) || daily_note=""
             [ -n "$daily_note" ] && cmd+=(--notes "$daily_note") && log_info "Reading daily note: $(basename "$daily_note")"
         fi
         local meta_file="${base}_metadata.json"
@@ -362,6 +419,7 @@ summarize_meeting() {
     "${cmd[@]}"
 
     if [ -f "$output" ]; then
+        hn_step_perf summarize "backend=$SUMMARIZER"
         log_success "Summary complete: $output"
         export_to_obsidian "$output" "$base" "$format"
         echo "$output"
@@ -379,11 +437,12 @@ export_to_obsidian() {
     fi
 
     local note
-    if note=$("$PYTHON" "${SCRIPT_DIR}/obsidian.py" export "$summary_file" \
+    if note=$("$HN_PY" "${SCRIPT_DIR}/obsidian.py" export "$summary_file" \
             --title "$title" --stamp "$(basename "$base")" --transcript "${base}.txt" 2>&1); then
         log_success "Obsidian note: $note"
     else
         log_warn "Could not write to Obsidian: $note"
+        hn_notify "HushNote: could not save to Obsidian" "${note:0:200}"
     fi
     return 0
 }
@@ -753,6 +812,7 @@ full_workflow() {
 }
 
 diarize_meeting() {
+    HN_STEP=diarize
     local audio_file="$1"
     shift
 
@@ -819,6 +879,7 @@ label_speakers() {
 }
 
 apply_speaker_labels() {
+    HN_STEP=labels
     local labeled_file="$1"
     shift
 
@@ -868,6 +929,7 @@ apply_speaker_labels() {
 }
 
 compress_audio() {
+    HN_STEP=compress
     local audio_file="$1"
     shift
 
@@ -905,6 +967,7 @@ compress_audio() {
 }
 
 trim_audio() {
+    HN_STEP=trim
     local audio_file="$1"
     shift
 
@@ -1419,6 +1482,26 @@ except Exception:
     echo "Total: $total  |  Pending: $pending  |  Partial: $partial  |  Done (local): $done_local  |  Done (uploaded): $done_uploaded"
 }
 
+# On exit of a pipeline command: log one RUN line and notify if it failed.
+HN_CMD=""
+HN_START=$SECONDS
+hn_on_exit() {
+    local code=$?
+    trap - EXIT
+    case "$HN_CMD" in
+        record|transcribe|summarize|diarize|label|apply-labels|trim|compress|process|process-last|full|catchup) ;;
+        *) exit "$code" ;;
+    esac
+    hn_log RUN main "cmd=$HN_CMD exit=$code secs=$(( SECONDS - HN_START ))"
+    # 130/143: stopped by the user or by shutdown, not a failure
+    if [ "$code" -ne 0 ] && [ "$code" -ne 130 ] && [ "$code" -ne 143 ]; then
+        local detail
+        detail=$("$HN_PY" "${SCRIPT_DIR}/hnlog.py" last-error "$HN_RUN" 2>/dev/null || true)
+        hn_notify "HushNote: ${HN_CMD} failed" "${detail:-exit code ${code}}. Details: hushnote log --errors"
+    fi
+    exit "$code"
+}
+
 # Main command dispatcher
 main() {
     if [ $# -eq 0 ]; then
@@ -1430,10 +1513,18 @@ main() {
 
     local command="$1"
     shift
+    HN_CMD="$command"
+    trap hn_on_exit EXIT
+    [ -e "${HUSHNOTE_LOG_DIR}/.pruned-$(date +%F)" ] || "$HN_PY" "${SCRIPT_DIR}/hnlog.py" prune --if-due >/dev/null 2>&1 || true
 
     case "$command" in
         record)
             record_meeting "$@"
+            ;;
+        log)
+            local log_python="$PYTHON"
+            [ -x "$log_python" ] || log_python="python3"
+            "$log_python" "${SCRIPT_DIR}/hnlog.py" "${@:-show}"
             ;;
         notes)
             local notes_python="$PYTHON"

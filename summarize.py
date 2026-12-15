@@ -18,7 +18,18 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+try:
+    import hnlog
+except ImportError:  # logging is optional
+    hnlog = None
+
+
+def log_event(level: str, msg: str, **fields) -> None:
+    if hnlog:
+        hnlog.event(level, "summarize", msg, **fields)
 
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
@@ -216,6 +227,7 @@ def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> 
         "--system-prompt", CLAUDE_SYSTEM,
         "--output-format", "json",
     ]
+    started = time.monotonic()
     try:
         proc = subprocess.run(cmd, input=prompt, text=True, capture_output=True,
                               timeout=timeout, cwd=state_dir)
@@ -227,7 +239,8 @@ def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> 
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        raise RuntimeError(f"Unexpected Claude output (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:300]}")
+        # stdout may hold model text derived from the transcript, so only stderr is ever reported
+        raise RuntimeError(f"Unexpected Claude output (exit {proc.returncode}): {proc.stderr[:200] or 'no error text'}")
 
     if proc.returncode != 0 or data.get("is_error"):
         msg = str(data.get("result") or proc.stderr or "unknown error")[:300]
@@ -236,11 +249,16 @@ def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> 
 
     usage = data.get("usage") or {}
     cached = (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+    cost = data.get("total_cost_usd", 0) or 0
     print(
         f"  tokens in={usage.get('input_tokens', 0)} cached={cached} out={usage.get('output_tokens', 0)}"
-        f" cost=${data.get('total_cost_usd', 0) or 0:.4f}",
+        f" cost=${cost:.4f}",
         file=sys.stderr,
     )
+    if hnlog:
+        hnlog.event("PERF", "claude", "call", **{
+            "in": usage.get("input_tokens", 0), "cached": cached, "out": usage.get("output_tokens", 0),
+            "cost": f"{cost:.5f}", "secs": f"{time.monotonic() - started:.1f}", "model": model})
     return str(data.get("result", ""))
 
 
@@ -292,6 +310,9 @@ def summarize_claude(
         ))
     except RuntimeError as e:
         print(f"Warning: review pass failed, keeping the draft. {e}", file=sys.stderr)
+        log_event("WARN", f"review pass failed, draft kept: {e}")
+        if hnlog:
+            hnlog.notify("HushNote: review pass failed", "The draft summary was kept without review.")
         return result
     if final:
         result["summary"] = final
@@ -335,6 +356,7 @@ def query_ollama(prompt: str, model: str = "llama3.1:8b", ollama_url: str = DEFA
         return response.json()["response"]
     except requests.exceptions.RequestException as e:
         print(f"Error querying Ollama: {e}", file=sys.stderr)
+        log_event("ERROR", f"Ollama request failed: {e}")
         sys.exit(1)
 
 
@@ -432,6 +454,7 @@ def main():
 
     if not transcription.strip():
         print("Error: Transcription is empty", file=sys.stderr)
+        log_event("ERROR", "transcription is empty (no speech detected?)")
         sys.exit(1)
 
     # Determine output file
@@ -469,6 +492,7 @@ def main():
 
     except Exception as e:
         print(f"Error during summarization: {e}", file=sys.stderr)
+        log_event("ERROR", f"{e}")
         sys.exit(1)
 
 

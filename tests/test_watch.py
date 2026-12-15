@@ -74,14 +74,16 @@ class FakePrompt:
 class FakeNotifier:
     def __init__(self, answers_by_title):
         self.answers = answers_by_title
-        self.asked, self.infos = [], []
+        self.asked, self.infos, self.urgent = [], [], []
 
     def ask(self, title, body, actions, timeout_s):
         self.asked.append((title, body, actions))
         return FakePrompt(self.answers.get(title, []))
 
-    def info(self, title, body):
+    def info(self, title, body, urgent=False):
         self.infos.append((title, body))
+        if urgent:
+            self.urgent.append((title, body))
 
 
 class FakeRecording:
@@ -98,6 +100,15 @@ class FakeRecording:
 
     def summary_path(self):
         return "/notes/meeting_summary.md"
+
+    handled = False
+    shrunk = False
+
+    def handled_failure(self):
+        return self.handled
+
+    def shrink_log(self):
+        self.shrunk = True
 
 
 class Harness:
@@ -230,6 +241,32 @@ class StateMachineTests(unittest.TestCase):
         h.step(5, MEET)
         self.assertTrue(prompt.cancelled)
         self.assertIsNone(h.w.end_prompt)
+
+    def finish_with(self, code, summary, handled):
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        rec = h.recordings[0]
+        rec.code, rec.handled = code, handled
+        rec.summary_path = lambda: summary
+        h.step(1)
+        return h, rec
+
+    def test_failure_the_pipeline_did_not_report_is_notified_urgently(self):
+        h, rec = self.finish_with(1, "", handled=False)
+        self.assertEqual(len(h.notifier.urgent), 1)
+        self.assertIn("failed", h.notifier.urgent[0][0])
+        self.assertTrue(rec.shrunk)
+
+    def test_failure_the_pipeline_already_reported_is_not_notified_twice(self):
+        h, _ = self.finish_with(1, "", handled=True)
+        self.assertEqual(h.notifier.urgent, [])
+
+    def test_success_notifies_once_without_alarm(self):
+        h, _ = self.finish_with(0, "/notes/x_summary.md", handled=True)
+        self.assertEqual(h.notifier.urgent, [])
+        self.assertIn(("Meeting notes ready", "/notes/x_summary.md"), h.notifier.infos)
 
     def test_shutdown_stops_active_recording(self):
         h = Harness({"Call detected: record it?": ["record"]})

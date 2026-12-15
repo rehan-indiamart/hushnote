@@ -35,6 +35,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+try:
+    import hnlog
+except ImportError:  # logging is optional
+    hnlog = None
+
 DEFAULT_NATIVE_APPS = "zoom,teams,slack,webex,skype"
 DEFAULT_BROWSERS = "chrome,chromium,firefox,brave,vivaldi,msedge,opera"
 DEFAULT_TITLE_REGEX = (
@@ -47,8 +52,10 @@ BROWSER_SUFFIX_RE = re.compile(
 )
 
 
-def log(msg: str) -> None:
+def log(msg: str, level: str = "INFO") -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+    if hnlog:
+        hnlog.event(level, "watch", msg)
 
 
 @dataclass
@@ -217,10 +224,10 @@ class Notifier:
             log(f"notification failed: {e}")
             return Prompt(None)
 
-    def info(self, title: str, body: str) -> None:
+    def info(self, title: str, body: str, urgent: bool = False) -> None:
         if shutil.which("notify-send"):
-            subprocess.Popen(["notify-send", "--app-name=HushNote", title, body],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cmd = ["notify-send", "--app-name=HushNote"] + (["--urgency=critical"] if urgent else [])
+            subprocess.Popen(cmd + [title, body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class Recording:
@@ -245,6 +252,17 @@ class Recording:
             self._log.close()
             self.pid_file.unlink(missing_ok=True)
         return code
+
+    def handled_failure(self) -> bool:
+        """True if hushnote already logged this run's exit (and so already notified)."""
+        if not hnlog:
+            return False
+        run = str(self.proc.pid)
+        return any(r["run"] == run and r["level"] == "RUN" for r in hnlog.read_day(hnlog.date.today()))
+
+    def shrink_log(self) -> None:
+        if hnlog:
+            hnlog.shrink_file(self.log_path)
 
     def stop(self) -> None:
         """SIGINT the whole group: the recorder finalizes the WAV, then transcribe + summarize continue."""
@@ -392,8 +410,13 @@ class Watcher:
             self.notifier.info("Meeting notes ready", summary)
             log(f"done: {summary}")
         else:
-            self.notifier.info("HushNote finished with errors", f"exit {code}; see {self.recording.log_path}")
-            log(f"recording pipeline exited with {code}; log: {self.recording.log_path}")
+            log(f"recording pipeline exited with {code}; log: {self.recording.log_path}", "ERROR")
+            # `hushnote full` notifies about its own failures; cover the cases it could not
+            # (it was killed, or died before its exit handler was installed).
+            if not self.recording.handled_failure():
+                self.notifier.info("HushNote: recording pipeline failed",
+                                   f"exit {code}; see {self.recording.log_path}", urgent=True)
+        self.recording.shrink_log()
         self.recording, self.end_prompt = None, None
         self.state, self.seen_since = IGNORED, None  # wait for this call to end before asking again
 
@@ -404,6 +427,25 @@ class Watcher:
         if self.recording and self.recording.poll() is None:
             log("stopping the active recording so its audio is saved")
             self.recording.stop()
+
+
+def claude_logged_in() -> Optional[bool]:
+    """True/False from `claude auth status`, None if it cannot be determined."""
+    claude = os.environ.get("CLAUDE_BIN") or "claude"
+    try:
+        out = subprocess.run([claude, "auth", "status"], capture_output=True, text=True, timeout=30).stdout
+        return bool(json.loads(out).get("loggedIn"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def daily_housekeeping(cfg: Config) -> None:
+    if hnlog:
+        hnlog.prune(extra_dirs=[cfg.state_dir])
+    if (os.environ.get("SUMMARIZER") or "ollama") == "claude" and claude_logged_in() is False:
+        log("Claude CLI is logged out: summaries will fail until `claude auth login` is run", "ERROR")
+        Notifier().info("HushNote: Claude is logged out",
+                        "Summaries will fail. Run: claude auth login", urgent=True)
 
 
 def stop_recording(cfg: Config) -> int:
@@ -470,11 +512,21 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle)
 
     log(f"listening for calls every {cfg.interval:g}s (auto-stop {'on' if cfg.auto_stop else 'off'})")
+    failures, reported, checked_day = 0, False, None
     while not stop["flag"]:
+        today = time.strftime("%Y-%m-%d")
+        if today != checked_day:  # once a day: tidy old logs, make sure summaries can actually run
+            checked_day = today
+            daily_housekeeping(cfg)
         try:
             watcher.tick()
+            failures, reported = 0, False
         except Exception as e:  # keep the service alive through transient errors
-            log(f"error: {e!r}")
+            failures += 1
+            log(f"error: {e!r}", "ERROR")
+            if failures >= 5 and not reported:
+                reported = True
+                Notifier().info("HushNote watcher is failing", f"{e!r}; see: hushnote log --errors", urgent=True)
         time.sleep(cfg.interval)
     watcher.shutdown()
     return 0

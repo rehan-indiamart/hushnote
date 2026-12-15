@@ -91,3 +91,8 @@
 # Folder and date format come from the vault's own daily-notes settings.
 #OBSIDIAN_VAULT="${HOME}/Documents/MyVault"
 #OBSIDIAN_MEETINGS_DIR=Meetings
+
+# Logs: one small file per day under ~/.local/state/hushnote/logs (see README)
+#LOG_MAX_KB=256        # past this a day's file keeps only warnings, errors and timings
+#LOG_KEEP_DAYS=14
+#HUSHNOTE_NOTIFY=1     # 0 turns off failure notifications

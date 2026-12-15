@@ -11,6 +11,11 @@ import os
 import sys
 from pathlib import Path
 
+try:
+    import hnlog
+except ImportError:  # logging is optional
+    hnlog = None
+
 # libcublas is bundled with Ollama on some systems and not on the system path
 _CUDA_LIBS = os.environ.get("CUDA_LIBS", "")
 if _CUDA_LIBS and _CUDA_LIBS not in os.environ.get("LD_LIBRARY_PATH", ""):
@@ -72,7 +77,12 @@ def transcribe_audio(
 
     # Determine device
     if device == "auto":
-        device = "cuda"
+        # Go straight to CPU when there is no CUDA device (avoids a failed GPU load on every run)
+        try:
+            import ctranslate2
+            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            device = "cuda"
 
     # int8_float16 uses ~half the VRAM of float16 with negligible quality loss.
     # Fall back to int8 on CPU if CUDA is not available.
@@ -221,11 +231,16 @@ def main():
             sidecar.write_text(json.dumps({"segments": result["segments"]}))
 
         # Print summary
+        if hnlog:
+            hnlog.event("INFO", "transcribe", "transcribed", segments=len(result["segments"]),
+                        language=result.get("language", "?"), model=args.model)
         print(f"\nTranscription complete!", file=sys.stderr)
         print(f"Segments: {len(result['segments'])}", file=sys.stderr)
 
     except Exception as e:
         print(f"Error during transcription: {e}", file=sys.stderr)
+        if hnlog:
+            hnlog.event("ERROR", "transcribe", f"transcription failed: {type(e).__name__}: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)

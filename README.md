@@ -244,6 +244,40 @@ Needs `pactl`, `notify-send` and, for browser calls on X11, `wmctrl`. Settings (
 
 A browser only shows its active tab's title, so a Meet tab in the background is missed until you bring it forward.
 
+## Logs and failure notifications
+
+Every run writes to one small file per day, `~/.local/state/hushnote/logs/hushnote-YYYY-MM-DD.log`
+(override with `HUSHNOTE_LOG_DIR`). It holds flow messages, timings, token counts and cost, and errors. It never contains
+transcript, summary or notes text. A line looks like:
+
+```
+2026-12-15 16:48:51 [r62067] PERF  transcribe secs=83 audio_s=1800 model=small
+2026-12-15 16:49:20 [r62067] ERROR summarize Claude call failed: ... Run `claude auth login`.
+2026-12-15 16:49:20 [r62067] RUN   main cmd=full exit=1 secs=412
+```
+
+`[r62067]` ties together every line of one run, including the ones written by the Python helpers.
+
+```bash
+hushnote log                    # tail of today's log
+hushnote log errors --days 3    # warnings and errors
+hushnote log summary --days 7   # per day: runs, failures, transcription speed, Claude tokens and cost
+hushnote log show --day 2026-12-14 --tail 200
+```
+
+Files stay small: lines are cut at 500 characters; past `LOG_MAX_KB` (default 256) a day's file keeps only warnings, errors,
+timings and run lines; at twice that nothing more is written; logs older than `LOG_KEEP_DAYS` (default 14) are deleted, along with the
+watcher's per-recording logs, which are also cut down to their start and end. The daily logs add up to about 7 MB at the very most.
+
+A desktop notification (critical, so it stays until dismissed) appears when:
+
+- any pipeline command fails (`full`, `process`, `transcribe`, `summarize`, `catchup`, ...), naming the step and the reason;
+- the Claude review pass fails and the unreviewed draft is kept, or saving to Obsidian fails;
+- a recording pipeline dies without reporting (killed, or failed before it could);
+- the watcher itself keeps failing, or the Claude CLI is found logged out (checked once a day).
+
+Set `HUSHNOTE_NOTIFY=0` to turn these off.
+
 ## Post-Summary Hook
 
 Set `POST_SUMMARY_HOOK` in `.hushnoterc` to run a script after every summary is created. The script receives the summary file path as `$1`. On success, hushnote writes a `.hook_done` marker so `catchup` knows not to re-run it.
