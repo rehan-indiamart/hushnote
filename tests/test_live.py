@@ -230,3 +230,43 @@ class FollowTests(Fixture):
         self.assertEqual(files, ["chunk_001.notes.md", "chunk_002.notes.md"])  # chunk 0 failed once, never retried
         self.assertEqual(seen.count(seen[0]), 1)
         self.assertTrue((self.tmp / "meeting_1.txt").exists())
+
+
+class PauseResumeTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        self.tmp = Path(tempfile.mkdtemp())
+        self.pidfile = self.tmp / "live.pid"
+        # a stand-in follower: its command line contains "live.py", like the real one
+        self.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "live.py", "follow"])
+        self.pidfile.write_text(str(self.proc.pid))
+        self.addCleanup(lambda: (self.proc.kill(), self.proc.wait()))
+
+    def wait_state(self, want):
+        import time
+        for _ in range(100):
+            if live.process_state(self.proc.pid) in want:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_pause_freezes_and_resume_continues(self):
+        self.assertEqual(live.control("pause", self.pidfile), 0)
+        self.assertTrue(self.wait_state("T"))
+        self.assertEqual(live.control("pause", self.pidfile), 0)   # pausing twice is harmless
+        self.assertEqual(live.control("resume", self.pidfile), 0)
+        self.assertTrue(self.wait_state("SR"))
+
+    def test_nothing_running_is_reported_not_signalled(self):
+        self.pidfile.write_text("99999999")
+        self.assertEqual(live.control("pause", self.pidfile), 1)
+        self.pidfile.unlink()
+        self.assertEqual(live.control("status", self.pidfile), 1)
+
+    def test_a_reused_pid_is_not_touched(self):
+        import subprocess
+        other = subprocess.Popen(["sleep", "30"])   # alive, but not the live follower
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        self.pidfile.write_text(str(other.pid))
+        self.assertEqual(live.control("pause", self.pidfile), 1)
+        self.assertNotEqual(live.process_state(other.pid), "T")

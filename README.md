@@ -202,6 +202,16 @@ record ──► meeting.wav (growing)
   The WAV stays on disk until the notes are written, and each finished chunk is a small JSON file, so a crash
   loses at most the current chunk.
 - Turn it off with `CHUNK_MINUTES=0` or `hushnote full --no-chunks`. It is skipped with `--diarize`.
+- **Call lagging?** Freeze it for the rest of the call, from any terminal:
+
+  ```bash
+  hushnote live pause     # the call gets the whole CPU back at once
+  hushnote live resume    # optional; it also resumes by itself when the recording stops
+  hushnote live status
+  ```
+
+  Pausing loses nothing: chunks already transcribed are kept, and when the recording stops the rest is
+  transcribed at full speed (the normal end-of-meeting speed for whatever was not done yet).
 
 | Variable | Default | Meaning |
 |---|---|---|

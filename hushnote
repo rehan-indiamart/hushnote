@@ -112,6 +112,7 @@ Commands:
     catchup            Process all unfinished recordings and run post-summary hook
     watch              Listen for Meet/Zoom/Teams calls and offer to record (see README)
     log                Show today's log (also: log errors, log summary, log path)
+    live               pause | resume | status: freeze live transcription if a call lags (it finishes after the meeting)
     notes              Open today's Obsidian daily note (--print to show it, --date YYYYMMDD)
 
 Options:
@@ -756,6 +757,7 @@ full_workflow() {
         local chunk_ok=false
         if [ -n "$HN_LIVE_PID" ]; then
             touch "${live_dir}/live.done"
+            kill -CONT "$HN_LIVE_PID" 2>/dev/null || true   # it may have been paused with `hushnote live pause`
             log_info "Step 2/5: Finishing live transcription..."
             hn_step_start
             local live_exit=0
@@ -1563,7 +1565,7 @@ hn_on_exit() {
         record|transcribe|summarize|diarize|label|apply-labels|trim|compress|process|process-last|full|catchup) ;;
         *) exit "$code" ;;
     esac
-    [ -n "$HN_LIVE_PID" ] && kill "$HN_LIVE_PID" 2>/dev/null
+    [ -n "$HN_LIVE_PID" ] && { kill -CONT "$HN_LIVE_PID"; kill "$HN_LIVE_PID"; } 2>/dev/null
     hn_log RUN main "cmd=$HN_CMD exit=$code secs=$(( SECONDS - HN_START ))"
     # 130/143: stopped by the user or by shutdown, not a failure
     if [ "$code" -ne 0 ] && [ "$code" -ne 130 ] && [ "$code" -ne 143 ]; then
@@ -1597,6 +1599,11 @@ main() {
             local log_python="$PYTHON"
             [ -x "$log_python" ] || log_python="python3"
             "$log_python" "${SCRIPT_DIR}/hnlog.py" "${@:-show}"
+            ;;
+        live)
+            local live_python="$PYTHON"
+            [ -x "$live_python" ] || live_python="python3"
+            exec "$live_python" "${SCRIPT_DIR}/live.py" "${@:-status}"
             ;;
         notes)
             local notes_python="$PYTHON"

@@ -11,6 +11,7 @@ unprocessed tail is left, and everything is merged into <meeting>.txt + <meeting
 the same files the one-shot transcription writes.
 
     live.py follow <meeting.wav> [--chunk-minutes 10] [-m small] [-l en] [--parent-pid N]
+    live.py pause | resume | status      (hushnote live ...) freeze the live transcription during a laggy call
 
 Exit codes: 0 merged transcript written, 1 bad input, 3 a chunk failed (the caller falls back
 to transcribing the whole recording, which is still on disk).
@@ -18,6 +19,7 @@ to transcribing the whole recording, which is still on disk).
 
 import argparse
 import array
+import atexit
 import json
 import os
 import signal
@@ -318,7 +320,61 @@ def _make_notes(cfg: Config, notes_fn, failed: set, stop=lambda: False) -> None:
             notes_file.write_text(text + "\n")
 
 
+# ---------------------------------------------------------------------------
+# Pause / resume: freeze the follower (SIGSTOP) so a laggy call gets the whole CPU back at once
+# ---------------------------------------------------------------------------
+
+def pid_file() -> Path:
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state_home / "hushnote" / "watch" / "live.pid"
+
+
+def running_pid(pidfile: Path) -> Optional[int]:
+    """PID of the live follower recorded in pidfile, if that process is still it."""
+    try:
+        pid = int(pidfile.read_text().strip())
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return None
+    return pid if b"live.py" in cmdline else None
+
+
+def process_state(pid: int) -> str:
+    """'R'/'S' running or sleeping, 'T' stopped, ... (from /proc)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return "?"
+
+
+def control(action: str, pidfile: Optional[Path] = None) -> int:
+    pidfile = pidfile or pid_file()
+    pid = running_pid(pidfile)
+    if pid is None:
+        print("No live transcription is running (nothing to do; it only runs while a recording is in progress).")
+        return 1
+    stopped = process_state(pid) == "T"
+    if action == "status":
+        print("Live transcription is PAUSED." if stopped else "Live transcription is running.")
+        return 0
+    if action == "pause":
+        if not stopped:
+            os.kill(pid, signal.SIGSTOP)
+            log("INFO", "live transcription paused by the user")
+        print("Live transcription paused: the call has the whole CPU back.\n"
+              "It carries on by itself when the recording stops (then the rest is transcribed at full speed),\n"
+              "or earlier with: hushnote live resume")
+    else:
+        os.kill(pid, signal.SIGCONT)
+        if stopped:
+            log("INFO", "live transcription resumed by the user")
+        print("Live transcription resumed.")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("pause", "resume", "status"):
+        return control(sys.argv[1])
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # `hushnote watch --stop` interrupts the recorder's whole process group
     parser = argparse.ArgumentParser(description="Transcribe a recording in chunks while it is still being made")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -336,6 +392,10 @@ def main() -> int:
 
     if os.nice(0) < 10:
         os.nice(10 - os.nice(0))  # never compete with the call for CPU
+    pidfile = pid_file()
+    pidfile.parent.mkdir(parents=True, exist_ok=True)
+    pidfile.write_text(str(os.getpid()))
+    atexit.register(lambda: pidfile.read_text().strip() == str(os.getpid()) and pidfile.unlink())
     cfg = Config(Path(args.wav), args.chunk_minutes, args.model, args.language, args.live_threads,
                  parent_pid=args.parent_pid, notes_after_min=args.notes_after, title=args.title)
     return follow(cfg)
