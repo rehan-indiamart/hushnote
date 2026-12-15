@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"  # resolves symlinks, so a link on PATH works
 
 # Load config file if it exists
 CONFIG_FILE="${SCRIPT_DIR}/.hushnoterc"
