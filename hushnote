@@ -132,6 +132,7 @@ Environment Variables:
     SUMMARIZER          Summary backend: ollama (default) or claude (headless Claude Code, draft + review)
     CLAUDE_MODEL        Claude model alias for SUMMARIZER=claude (default: haiku)
     CLAUDE_BIN          Claude CLI executable (default: claude)
+    HUSHNOTE_CLAUDE_EFFORT       Claude effort level for summaries: low (default), medium, high, xhigh, max, default
     SUMMARY_REVIEW      Set to 0 to skip the review pass with SUMMARIZER=claude (default: 1)
     LOG_MAX_KB          Per-day log size where only warnings, errors and timings are still written (default: 256)
     LOG_KEEP_DAYS       Days of daily logs to keep (default: 14)

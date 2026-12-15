@@ -316,6 +316,7 @@ class Watcher:
         self.end_prompt: Optional[Prompt] = None
         self.end_prompt_dismissed = False
         self.recording = None
+        self.processing: list = []  # stopped recordings still being transcribed and summarised
 
     # A call counts as ended only after end_after seconds without it (mic flickers during mutes).
     def _call_over(self, now: float) -> bool:
@@ -326,6 +327,7 @@ class Watcher:
         call = self.probe()
         if call:
             self.call, self.last_seen = call, now
+        self._poll_processing()
 
         if self.state == IDLE:
             self._idle(now, call)
@@ -374,10 +376,17 @@ class Watcher:
 
     def _recording(self, now: float) -> None:
         code = self.recording.poll()
-        if code is not None:
-            self._finished(code)
+        if code is not None:  # the pipeline ended while we were still "recording" (crash, or stopped elsewhere)
+            self.processing.append(self.recording)
+            self._release(now)
+            self._poll_processing()
             return
+        flag = self.cfg.state_dir / "stop.request"  # written by `hushnote watch --stop`
+        if flag.exists():
+            flag.unlink(missing_ok=True)
+            self.recording.stopping = True
         if self.recording.stopping:
+            self._stop_and_release(now)
             return
         if not self._call_over(now):
             if self.end_prompt is not None:  # the call came back (unmuted after a pause)
@@ -386,7 +395,7 @@ class Watcher:
             return
         if self.cfg.auto_stop:
             log("call ended; stopping (auto-stop)")
-            self.recording.stop()
+            self._stop_and_release(now)
             return
         if self.end_prompt is None and not self.end_prompt_dismissed:
             log("call ended; asking whether to stop")
@@ -400,25 +409,43 @@ class Watcher:
             self.end_prompt = None
             if answer == "stop":
                 log("stopping on request")
-                self.recording.stop()
+                self._stop_and_release(now)
             else:
                 self.end_prompt_dismissed = True  # stay quiet; stop later with `hushnote watch --stop`
 
-    def _finished(self, code: int) -> None:
-        summary = self.recording.summary_path()
+    def _stop_and_release(self, now: float) -> None:
+        """Stop recording, then hand the pipeline to the background so the next call is noticed at once."""
+        self.recording.stop()
+        self.processing.append(self.recording)
+        self._release(now)
+        log("recording stopped; transcribing and summarising in the background")
+
+    def _release(self, now: float) -> None:
+        self.recording, self.end_prompt = None, None
+        self.seen_since = None
+        # If the same call is still going (stopped mid-call), do not ask about it again.
+        self.state = IDLE if self._call_over(now) else IGNORED
+
+    def _poll_processing(self) -> None:
+        for rec in list(self.processing):
+            code = rec.poll()
+            if code is not None:
+                self.processing.remove(rec)
+                self._finished(rec, code)
+
+    def _finished(self, rec, code: int) -> None:
+        summary = rec.summary_path()
         if code == 0 and summary:
             self.notifier.info("Meeting notes ready", summary)
             log(f"done: {summary}")
         else:
-            log(f"recording pipeline exited with {code}; log: {self.recording.log_path}", "ERROR")
+            log(f"recording pipeline exited with {code}; log: {rec.log_path}", "ERROR")
             # `hushnote full` notifies about its own failures; cover the cases it could not
             # (it was killed, or died before its exit handler was installed).
-            if not self.recording.handled_failure():
+            if not rec.handled_failure():
                 self.notifier.info("HushNote: recording pipeline failed",
-                                   f"exit {code}; see {self.recording.log_path}", urgent=True)
-        self.recording.shrink_log()
-        self.recording, self.end_prompt = None, None
-        self.state, self.seen_since = IGNORED, None  # wait for this call to end before asking again
+                                   f"exit {code}; see {rec.log_path}", urgent=True)
+        rec.shrink_log()
 
     def shutdown(self) -> None:
         """Service stopping: finalize the audio; processing carries on in its own process group."""
@@ -457,6 +484,7 @@ def stop_recording(cfg: Config) -> int:
     except (OSError, ValueError):
         print("No active recording started by the watcher.")
         return 1
+    (cfg.state_dir / "stop.request").touch()  # lets the running watcher move on to the next call at once
     print("Stopping; transcription and notes will follow in the background.")
     return 0
 

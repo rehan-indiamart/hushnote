@@ -94,7 +94,7 @@ class SummarizeTests(unittest.TestCase):
         self.run_cli(txt)
         args = (self.fake_dir / "args0.txt").read_text()
         for flag in ("--tools", "--strict-mcp-config", "--disable-slash-commands",
-                     "--no-session-persistence", "--model haiku"):
+                     "--no-session-persistence", "--model haiku", "--effort low"):
             self.assertIn(flag, args)
 
     def test_no_review_runs_one_call(self):
@@ -156,6 +156,20 @@ class SummarizeTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
+    def test_empty_sections_are_dropped_but_real_ones_kept(self):
+        text = ("## Summary\nWe chose Zenith.\n\n## Decisions\n- Pick Zenith. (01:00)\n\n"
+                "## Action Items\nNo action items were stated.\n\n"
+                "## Participants\n- Not clearly identified by name in the transcript, so this section is omitted.\n")
+        out = summarize.drop_empty_sections(text)
+        self.assertIn("## Summary", out)
+        self.assertIn("Pick Zenith", out)
+        self.assertNotIn("Action Items", out)
+        self.assertNotIn("Participants", out)
+
+    def test_participants_with_names_survive(self):
+        out = summarize.drop_empty_sections("## Participants\n- Priya\n- Rahul\n")
+        self.assertIn("Priya", out)
+
     def test_compact_lines_group_and_clean(self):
         segs = [{"start": 0, "text": " Um, hello "}, {"start": 10, "text": "world"}, {"start": 40, "text": "next"}]
         lines = summarize.compact_lines(segs, window=30)

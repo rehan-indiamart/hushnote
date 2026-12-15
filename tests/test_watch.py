@@ -112,7 +112,7 @@ class FakeRecording:
 
 
 class Harness:
-    def __init__(self, answers):
+    def __init__(self, answers, cfg=None):
         self.now = 0.0
         self.call = None
         self.notifier = FakeNotifier(answers)
@@ -124,7 +124,7 @@ class Harness:
             self.recordings.append(r)
             return r
 
-        self.w = watch.Watcher(CFG, probe=lambda: self.call, notifier=self.notifier,
+        self.w = watch.Watcher(cfg or CFG, probe=lambda: self.call, notifier=self.notifier,
                                recorder_factory=factory, external=lambda: self.external,
                                clock=lambda: self.now)
 
@@ -200,7 +200,7 @@ class StateMachineTests(unittest.TestCase):
         h.step(1)   # answer: stop
         self.assertTrue(h.recordings[0].stopping)
         h.step(1)   # fake pipeline already finished
-        self.assertEqual(h.w.state, watch.IGNORED)
+        self.assertEqual(h.w.state, watch.IDLE)  # free to notice the next call
         self.assertIn(("Meeting notes ready", "/notes/meeting_summary.md"), h.notifier.infos)
 
     def test_keep_recording_asks_once(self):
@@ -267,6 +267,48 @@ class StateMachineTests(unittest.TestCase):
         h, _ = self.finish_with(0, "/notes/x_summary.md", handled=True)
         self.assertEqual(h.notifier.urgent, [])
         self.assertIn(("Meeting notes ready", "/notes/x_summary.md"), h.notifier.infos)
+
+    def test_next_call_is_noticed_while_the_previous_one_is_still_processing(self):
+        h = Harness({"Call detected: record it?": ["record"], "Call ended": ["stop"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)                      # recording call A
+        h.recordings[0].stop = lambda: setattr(h.recordings[0], "stopping", True)  # pipeline keeps running
+        h.step(5, None)
+        h.step(40)                     # call A over -> asks to stop
+        h.step(1)                      # stop -> processing in the background
+        self.assertEqual(h.w.state, watch.IDLE)
+        self.assertEqual(len(h.w.processing), 1)
+        h.step(5, watch.Call("chrome", "Call B"))
+        h.step(11)
+        self.assertEqual([t for t, *_ in h.notifier.asked].count("Call detected: record it?"), 2)
+        self.assertEqual(h.notifier.asked[-1][1], "Call B")
+        self.assertEqual(h.recordings[0].code, None)  # A is still processing
+
+    def test_stopping_mid_call_does_not_reprompt_for_the_same_call(self):
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        h.recordings[0].stop = lambda: setattr(h.recordings[0], "stopping", True)
+        h.recordings[0].stopping = True   # user ran `hushnote watch --stop` while the call continues
+        h.step(5)                          # call still detected
+        self.assertEqual(h.w.state, watch.IGNORED)
+        for _ in range(10):
+            h.step(5)
+        self.assertEqual([t for t, *_ in h.notifier.asked].count("Call detected: record it?"), 1)
+
+    def test_stop_request_file_releases_the_watcher(self):
+        import tempfile
+        cfg = watch.Config(start_after=10, end_after=30, state_dir=Path(tempfile.mkdtemp()))
+        h = Harness({"Call detected: record it?": ["record"]}, cfg=cfg)
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        (cfg.state_dir / "stop.request").touch()
+        h.step(1, None)
+        self.assertNotEqual(h.w.state, watch.RECORDING)
+        self.assertFalse((cfg.state_dir / "stop.request").exists())
 
     def test_shutdown_stops_active_recording(self):
         h = Harness({"Call detected: record it?": ["record"]})

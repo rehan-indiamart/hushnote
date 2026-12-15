@@ -76,6 +76,7 @@
 # claude needs `claude auth login` once and sends transcript text only.
 #SUMMARIZER=ollama
 #CLAUDE_MODEL=haiku
+#HUSHNOTE_CLAUDE_EFFORT=low     # low|medium|high|xhigh|max, or "default". Low avoids hidden thinking tokens.
 #SUMMARY_REVIEW=1
 
 # Whisper speed on CPU-only machines: beam 1-2 is much faster than the default 5; VAD skips silence.

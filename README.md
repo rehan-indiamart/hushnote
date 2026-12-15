@@ -188,6 +188,7 @@ Only transcript text is sent, never audio. It needs `claude auth login` run once
 SUMMARIZER=claude
 CLAUDE_MODEL=haiku       # model alias
 SUMMARY_REVIEW=1         # 0 skips the review pass
+HUSHNOTE_CLAUDE_EFFORT=low        # low (default) avoids hidden thinking tokens; raise it if summaries feel thin
 ```
 
 It makes two calls:

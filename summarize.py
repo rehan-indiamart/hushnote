@@ -74,6 +74,7 @@ DRAFT_PROMPT = """Write meeting notes from the transcript below.
 Rules:
 - Ignore small talk, greetings, jokes, audio or connection trouble, scheduling chatter and anything unrelated to the meeting's purpose.
 - Be specific. Prefer names, numbers and concrete outcomes over generic phrasing.
+- Never write a section only to say it is empty: omit it instead.
 - Only list an action item if someone clearly committed to it. Include owner and deadline when stated.
 - The user's own notes (if any) mark what mattered to them: cover those points first.
 {cite_rule}
@@ -186,6 +187,34 @@ def excerpts_for(draft: str, lines, context: int = 1) -> str:
     return render_lines([lines[j] for j in sorted(wanted)])
 
 
+EMPTY_BODY_RE = re.compile(
+    r"\b(omit|omitted|none|n/a|not (clearly )?(identified|stated|mentioned|specified|named)|"
+    r"no (decisions?|action items?|participants?|names?|one))\b", re.IGNORECASE)
+
+
+def drop_empty_sections(text: str) -> str:
+    """Remove Decisions / Action Items / Participants sections that only say they are empty."""
+    out, section, body = [], None, []
+
+    def flush():
+        keep = True
+        if section and section.strip().lower() in ("decisions", "action items", "participants"):
+            content = [l for l in body if l.strip()]
+            keep = not (1 <= len(content) <= 2 and all(EMPTY_BODY_RE.search(l) for l in content))
+        if keep:
+            out.extend(([f"## {section}"] if section else []) + body)
+
+    for line in text.splitlines():
+        m = re.match(r"^##\s+(.+?)\s*$", line)
+        if m:
+            flush()
+            section, body = m.group(1), []
+        else:
+            body.append(line)
+    flush()
+    return "\n".join(out).strip()
+
+
 def meta_block(title: str) -> str:
     return f"Meeting title: {title}\n" if title else ""
 
@@ -227,6 +256,11 @@ def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> 
         "--system-prompt", CLAUDE_SYSTEM,
         "--output-format", "json",
     ]
+    # Extended thinking inflated output tokens ~3-4x for this task (measured), so default to low effort.
+    # HUSHNOTE_CLAUDE_EFFORT=low|medium|high|xhigh|max, or "default" to leave the CLI's own setting.
+    effort = (os.environ.get("HUSHNOTE_CLAUDE_EFFORT") or "low").lower()
+    if effort != "default":
+        cmd += ["--effort", effort]
     started = time.monotonic()
     try:
         proc = subprocess.run(cmd, input=prompt, text=True, capture_output=True,
@@ -315,7 +349,7 @@ def summarize_claude(
             hnlog.notify("HushNote: review pass failed", "The draft summary was kept without review.")
         return result
     if final:
-        result["summary"] = final
+        result["summary"] = drop_empty_sections(final)
     return result
 
 
