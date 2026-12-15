@@ -65,7 +65,7 @@ class Config:
     end_after: float = 30.0         # seconds without a call before it counts as ended
     auto_stop: bool = False
     prompt_timeout: int = 60        # seconds the Record/Ignore prompt stays up
-    stop_grace: int = 60            # seconds to answer "Keep recording?" before the recording stops by itself
+    stop_grace: int = 10            # seconds to answer "Keep recording?" before the recording stops by itself
     keep_minutes: float = 15.0      # after "Keep recording", how long before asking again
     native_apps: List[str] = field(default_factory=lambda: DEFAULT_NATIVE_APPS.split(","))
     browsers: List[str] = field(default_factory=lambda: DEFAULT_BROWSERS.split(","))
@@ -87,7 +87,7 @@ class Config:
             end_after=float(env.get("WATCH_END_AFTER") or 30),
             auto_stop=(env.get("WATCH_AUTO_STOP") or "0").lower() in ("1", "true", "yes", "on"),
             prompt_timeout=int(env.get("WATCH_PROMPT_TIMEOUT") or 60),
-            stop_grace=int(env.get("WATCH_STOP_GRACE") or 60),
+            stop_grace=int(env.get("WATCH_STOP_GRACE") or 10),
             keep_minutes=float(env.get("WATCH_KEEP_MINUTES") or 15),
             native_apps=csv("WATCH_NATIVE_APPS", DEFAULT_NATIVE_APPS),
             browsers=csv("WATCH_BROWSERS", DEFAULT_BROWSERS),

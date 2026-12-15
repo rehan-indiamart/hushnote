@@ -218,10 +218,10 @@ class StateMachineTests(unittest.TestCase):
 
     def test_no_answer_stops_after_the_grace_period(self):
         h = self.call_ended([])
-        h.step(30)
+        h.step(5)
         self.assertFalse(h.recordings[0].stopping)   # still waiting for an answer
-        h.step(31)
-        self.assertTrue(h.recordings[0].stopping)    # 61 s with no answer: ended by default
+        h.step(6)
+        self.assertTrue(h.recordings[0].stopping)    # 11 s with no answer: ended by default
         self.assertTrue(h.notifier.asked and h.w.state == watch.IDLE)
 
     def test_dismissing_the_prompt_also_stops(self):
@@ -240,7 +240,7 @@ class StateMachineTests(unittest.TestCase):
         h.notifier.answers["Call ended"] = []   # this time nobody answers
         h.step(120)          # past 15 minutes: asks again
         self.assertEqual([t for t, *_ in h.notifier.asked].count("Call ended"), 2)
-        h.step(61)           # and unanswered, it stops
+        h.step(11)           # and unanswered, it stops
         self.assertTrue(h.recordings[0].stopping)
 
     def test_a_call_that_returns_after_keep_gets_a_fresh_question(self):

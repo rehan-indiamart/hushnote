@@ -267,7 +267,7 @@ Set `OBSIDIAN_VAULT` to your vault folder in `.hushnoterc`:
 `hushnote watch` listens for calls and asks before recording anything. It spots Zoom, Teams and Slack huddles by their
 microphone use, and Google Meet or other web calls by a browser holding the microphone while a window title looks like a call.
 A desktop notification offers **Record** or **Ignore**. When the call ends, a notification says the notes will be
-written in 60 seconds and offers **Keep recording** (or **Stop now**). Stopping is the default: if you do nothing, or
+written in 10 seconds and offers **Keep recording** (or **Stop now**). Stopping is the default: if you do nothing, or
 dismiss the notification, the recording stops and the notes are made in the background. If you keep recording, you are
 asked again after 15 minutes if the call is still over.
 
@@ -287,7 +287,7 @@ Needs `pactl`, `notify-send` and, for browser calls on X11, `wmctrl`. Settings (
 | `WATCH_START_AFTER` | `10` | Seconds a call must persist before asking |
 | `WATCH_END_AFTER` | `30` | Seconds without a call before it counts as ended |
 | `WATCH_AUTO_STOP` | `0` | `1` stops as soon as the call ends, without the notification |
-| `WATCH_STOP_GRACE` | `60` | Seconds you have to press Keep recording before it stops by itself |
+| `WATCH_STOP_GRACE` | `10` | Seconds you have to press Keep recording before it stops by itself |
 | `WATCH_KEEP_MINUTES` | `15` | After Keep recording, minutes before the question is asked again |
 | `WATCH_TITLE_REGEX` | Meet, Zoom, Teams, Huddle, Webex... | Browser window titles that count as a call |
 | `WATCH_NATIVE_APPS` | `zoom,teams,slack,webex,skype` | Apps that count as a call whenever they use the mic |
