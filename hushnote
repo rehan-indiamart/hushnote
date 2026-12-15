@@ -21,6 +21,11 @@ WHISPER_MODEL="${WHISPER_MODEL:-base}"
 WHISPER_LANGUAGE="${WHISPER_LANGUAGE:-}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-llama3.1:8b}"
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+# Summarizer backend: "ollama" (local, default) or "claude" (headless Claude Code CLI, draft + review)
+export SUMMARIZER="${SUMMARIZER:-ollama}"
+export CLAUDE_MODEL="${CLAUDE_MODEL:-haiku}"   # Claude model alias for the claude backend
+export CLAUDE_BIN="${CLAUDE_BIN:-claude}"       # Claude CLI executable
+export SUMMARY_REVIEW="${SUMMARY_REVIEW:-1}"    # 0 = skip the review pass (claude backend)
 PROCESS_TIMEOUT="${PROCESS_TIMEOUT:-7200}"  # Max seconds for process/process-last (default: 2h)
 TRIM_NOISE_DB="${TRIM_NOISE_DB:--35}"       # dB threshold for silence detection (default: -35)
 TRIM_MIN_SILENCE="${TRIM_MIN_SILENCE:-60}"  # Minimum silence duration in seconds (default: 60)
@@ -55,6 +60,7 @@ Commands:
     list               List all recordings
     status             Show status of all recordings (what needs processing)
     catchup            Process all unfinished recordings and run post-summary hook
+    watch              Listen for Meet/Zoom/Teams calls and offer to record (see README)
 
 Options:
     -d, --duration SEC  Recording duration in seconds (default: manual stop with Ctrl+C)
@@ -78,7 +84,11 @@ Environment Variables:
     WHISPER_MODEL       Default Whisper model (default: base)
     OLLAMA_MODEL        Default Ollama model (default: llama3.1:8b)
     OLLAMA_URL          Ollama API URL (default: http://localhost:11434)
-    HF_TOKEN            HuggingFace API token (for speaker diarization)
+    SUMMARIZER          Summary backend: ollama (default) or claude (headless Claude Code, draft + review)
+    CLAUDE_MODEL        Claude model alias for SUMMARIZER=claude (default: haiku)
+    CLAUDE_BIN          Claude CLI executable (default: claude)
+    SUMMARY_REVIEW      Set to 0 to skip the review pass with SUMMARIZER=claude (default: 1)
+    HF_TOKEN           HuggingFace API token (for speaker diarization)
     PROCESS_TIMEOUT     Max seconds for process/process-last before auto-kill (default: 7200)
     TRIM_NOISE_DB       Silence threshold in dB for tail trimming (default: -35)
     TRIM_MIN_SILENCE    Minimum silence duration in seconds to consider a tail (default: 60)
@@ -258,6 +268,8 @@ transcribe_meeting() {
 
     local cmd="\"$PYTHON\" \"${SCRIPT_DIR}/transcribe.py\" \"$audio_file\" -m $model -f $format -o \"$output\""
     [ -n "$language" ] && cmd="$cmd -l $language"
+    # Timestamped sidecar so the claude summarizer can cite transcript times
+    [ "$format" = "txt" ] && cmd="$cmd --sidecar-json"
 
     eval $cmd
 
@@ -304,19 +316,38 @@ summarize_meeting() {
     fi
 
     log_info "Summarizing transcription: $transcription_file"
-    log_info "Using Ollama model: $model"
+    if [ "$SUMMARIZER" = "claude" ]; then
+        log_info "Using Claude ($CLAUDE_MODEL), review pass: $([ "$SUMMARY_REVIEW" = "0" ] && echo off || echo on)"
+    else
+        log_info "Using Ollama model: $model"
+    fi
 
     # Derive output path, stripping _trimmed suffix so summaries are named
     # after the meeting base rather than the trimmed file.
+    local base="${transcription_file%.*}"
+    base="${base%_trimmed}"
     if [ -z "$output" ]; then
-        local base="${transcription_file%.*}"
-        base="${base%_trimmed}"
         output="${base}_summary.${format}"
     fi
 
-    local cmd="\"$PYTHON\" \"${SCRIPT_DIR}/summarize.py\" \"$transcription_file\" -m $model -f $format -o \"$output\""
+    # Built as an array (no eval): the title can come from a window title, which is untrusted text
+    local cmd=("$PYTHON" "${SCRIPT_DIR}/summarize.py" "$transcription_file"
+               -m "$model" -f "$format" -o "$output" --backend "$SUMMARIZER")
 
-    eval $cmd
+    if [ "$SUMMARIZER" = "claude" ]; then
+        # Your own notes (notes.md in the meeting folder) and the title anchor what matters
+        local notes_file
+        notes_file="$(dirname "$transcription_file")/notes.md"
+        [ -f "$notes_file" ] && cmd+=(--notes "$notes_file")
+        local meta_file="${base}_metadata.json"
+        if [ -f "$meta_file" ]; then
+            local meeting_title
+            meeting_title=$(sed -n 's/.*"title": *"\(.*\)".*/\1/p' "$meta_file" | head -1)
+            [ -n "$meeting_title" ] && cmd+=(--title "$meeting_title")
+        fi
+    fi
+
+    "${cmd[@]}"
 
     if [ -f "$output" ]; then
         log_success "Summary complete: $output"
@@ -1370,6 +1401,12 @@ main() {
     case "$command" in
         record)
             record_meeting "$@"
+            ;;
+        watch)
+            # Stdlib-only helper; fall back to system python if the venv is not built yet
+            local watch_python="$PYTHON"
+            [ -x "$watch_python" ] || watch_python="python3"
+            HUSHNOTE_BIN="${SCRIPT_DIR}/hushnote" exec "$watch_python" "${SCRIPT_DIR}/watch.py" "$@"
             ;;
         transcribe)
             if [ $# -eq 0 ]; then

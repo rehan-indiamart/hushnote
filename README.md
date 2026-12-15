@@ -166,6 +166,59 @@ Recordings are organized by date and meeting:
         └── meeting_20260310_090012.hook_done     # written after hook runs
 ```
 
+## Summarize with Claude (optional)
+
+Set `SUMMARIZER=claude` to write the summary with the headless Claude Code CLI instead of a local Ollama model.
+Only transcript text is sent, never audio. It needs `claude auth login` run once in a terminal.
+
+```bash
+# In .hushnoterc:
+SUMMARIZER=claude
+CLAUDE_MODEL=haiku       # model alias
+SUMMARY_REVIEW=1         # 0 skips the review pass
+```
+
+It makes two calls:
+
+1. **Draft.** Filler words are stripped and the transcript is sent as timestamped lines. Small talk and tooling chatter are ignored,
+   and every bullet cites the time it came from, e.g. `(12:30)`.
+2. **Review.** The draft plus only the cited excerpts go back for editing: banter, repeats and unsupported claims are removed,
+   action items need a clear commitment, and shaky points are marked `(unclear)`.
+
+Put your own notes in `notes.md` inside the meeting folder before summarizing; they are treated as what mattered most.
+The call runs with no tools, no MCP servers and no skills loaded, so the token cost is the transcript plus a short prompt.
+Token counts and cost for each call are printed to stderr.
+
+## Call watcher
+
+`hushnote watch` listens for calls and asks before recording anything. It spots Zoom, Teams and Slack huddles by their
+microphone use, and Google Meet or other web calls by a browser holding the microphone while a window title looks like a call.
+A desktop notification offers **Record** or **Ignore**. When the call ends you are asked whether to stop; stopping runs
+the normal transcribe and summarize steps in the background.
+
+```bash
+hushnote watch --once        # show what is detected right now (useful when tuning)
+hushnote watch --stop        # stop the recording the watcher started
+hushnote watch --notify-test # check that notification buttons work on your desktop
+scripts/install-service.sh   # systemd user service: starts at login
+journalctl --user -u hushnote-watch -f
+```
+
+Needs `pactl`, `notify-send` and, for browser calls on X11, `wmctrl`. Settings (all optional, in `.hushnoterc`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WATCH_INTERVAL` | `5` | Seconds between checks |
+| `WATCH_START_AFTER` | `10` | Seconds a call must persist before asking |
+| `WATCH_END_AFTER` | `30` | Seconds without a call before it counts as ended |
+| `WATCH_AUTO_STOP` | `0` | `1` stops automatically instead of asking |
+| `WATCH_TITLE_REGEX` | Meet, Zoom, Teams, Huddle, Webex... | Browser window titles that count as a call |
+| `WATCH_NATIVE_APPS` | `zoom,teams,slack,webex,skype` | Apps that count as a call whenever they use the mic |
+| `WATCH_RECORD_ARGS` | empty | Extra arguments for `hushnote full` |
+| `WATCH_AUDIO_SOURCE_TYPE` | `both` | Mic, system audio, or both for watcher recordings |
+
+A browser only shows its active tab's title, so a Meet tab in the background is missed until you bring it forward.
+
 ## Post-Summary Hook
 
 Set `POST_SUMMARY_HOOK` in `.hushnoterc` to run a script after every summary is created. The script receives the summary file path as `$1`. On success, hushnote writes a `.hook_done` marker so `catchup` knows not to re-run it.

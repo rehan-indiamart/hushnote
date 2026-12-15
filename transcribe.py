@@ -83,7 +83,11 @@ def transcribe_audio(
         return WhisperModel(model_size, device=dev, compute_type=ctype)
 
     def _run_transcription(mdl):
-        kwargs = {"beam_size": 5}
+        # CPU-only machines can trade a little accuracy for speed: WHISPER_BEAM_SIZE=1 is ~2-3x faster,
+        # WHISPER_VAD=1 skips silence.
+        kwargs = {"beam_size": int(os.environ.get("WHISPER_BEAM_SIZE") or 5)}
+        if (os.environ.get("WHISPER_VAD") or "0").lower() in ("1", "true", "yes", "on"):
+            kwargs["vad_filter"] = True
         if language:
             kwargs["language"] = language
         segments, info = mdl.transcribe(str(audio_file), **kwargs)
@@ -181,6 +185,9 @@ def main():
                        help="Output format (default: txt)")
     parser.add_argument("-o", "--output",
                        help="Output file (default: audio_file.txt)")
+    parser.add_argument("--sidecar-json", action="store_true",
+                       help="Also write <output stem>.segments.json with timestamped segments "
+                            "(lets the summarizer cite timestamps)")
 
     args = parser.parse_args()
 
@@ -208,6 +215,10 @@ def main():
 
         # Save results
         save_transcription(result, output_file, args.format)
+
+        if args.sidecar_json and args.format != "json":
+            sidecar = Path(output_file).with_suffix(".segments.json")
+            sidecar.write_text(json.dumps({"segments": result["segments"]}))
 
         # Print summary
         print(f"\nTranscription complete!", file=sys.stderr)

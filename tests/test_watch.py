@@ -1,0 +1,244 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import watch  # noqa: E402
+
+
+def stream(binary, app="", corked=False):
+    return {
+        "corked": corked,
+        "properties": {"application.process.binary": binary, "application.name": app},
+    }
+
+
+CFG = watch.Config(start_after=10, end_after=30, interval=5)
+
+
+class DetectTests(unittest.TestCase):
+    def detect(self, streams, titles):
+        return watch.detect_call(watch.parse_streams(json.dumps(streams)), titles, CFG)
+
+    def test_meet_in_browser_needs_call_title(self):
+        s = [stream("chrome", "Google Chrome input")]
+        call = self.detect(s, ["Meet - abc-defg-hij - Google Chrome", "Notes"])
+        self.assertIsNotNone(call)
+        self.assertEqual(call.title, "abc-defg-hij")
+        self.assertIsNone(self.detect(s, ["Saudul, Tharun - Chat - Google Chrome"]))
+
+    def test_browser_without_mic_stream_is_not_a_call(self):
+        self.assertIsNone(self.detect([], ["Meet - abc-defg-hij - Google Chrome"]))
+
+    def test_native_zoom(self):
+        call = self.detect([stream("zoom")], ["Zoom Meeting", "Notes"])
+        self.assertEqual(call.app, "zoom")
+        self.assertEqual(call.title, "Zoom Meeting")
+
+    def test_native_app_without_window_title_falls_back(self):
+        self.assertEqual(self.detect([stream("slack")], []).title, "Slack call")
+
+    def test_own_recorder_and_corked_streams_ignored(self):
+        titles = ["Meet - abc-defg-hij - Google Chrome"]
+        self.assertIsNone(self.detect([stream("ffmpeg"), stream("pw-record")], titles))
+        self.assertIsNone(self.detect([stream("zoom", corked=True)], titles))
+
+    def test_title_is_sanitised_and_truncated(self):
+        s = [stream("firefox")]
+        call = self.detect(s, ["Meet - " + "x" * 200 + "\x07 - Mozilla Firefox"])
+        self.assertLessEqual(len(call.title), 80)
+        self.assertNotIn("\x07", call.title)
+
+    def test_parse_windows(self):
+        text = "0x01  0 host Meet - a-b-c - Google Chrome\n0x02 -1 host Desktop\nbroken"
+        self.assertEqual(watch.parse_windows(text), ["Meet - a-b-c - Google Chrome", "Desktop"])
+
+    def test_bad_json(self):
+        self.assertEqual(watch.parse_streams("not json"), [])
+
+
+class FakePrompt:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.cancelled = False
+
+    def poll(self):
+        return self.answers.pop(0) if self.answers else None
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class FakeNotifier:
+    def __init__(self, answers_by_title):
+        self.answers = answers_by_title
+        self.asked, self.infos = [], []
+
+    def ask(self, title, body, actions, timeout_s):
+        self.asked.append((title, body, actions))
+        return FakePrompt(self.answers.get(title, []))
+
+    def info(self, title, body):
+        self.infos.append((title, body))
+
+
+class FakeRecording:
+    def __init__(self, title):
+        self.title, self.code, self.stopping = title, None, False
+        self.log_path = Path("/tmp/fake.log")
+
+    def poll(self):
+        return self.code
+
+    def stop(self):
+        self.stopping = True
+        self.code = 0  # pipeline finishes immediately in the fake
+
+    def summary_path(self):
+        return "/notes/meeting_summary.md"
+
+
+class Harness:
+    def __init__(self, answers):
+        self.now = 0.0
+        self.call = None
+        self.notifier = FakeNotifier(answers)
+        self.recordings = []
+        self.external = False
+
+        def factory(title):
+            r = FakeRecording(title)
+            self.recordings.append(r)
+            return r
+
+        self.w = watch.Watcher(CFG, probe=lambda: self.call, notifier=self.notifier,
+                               recorder_factory=factory, external=lambda: self.external,
+                               clock=lambda: self.now)
+
+    def step(self, seconds, call="keep"):
+        if call != "keep":
+            self.call = call
+        self.now += seconds
+        self.w.tick()
+
+
+MEET = watch.Call("chrome", "Standup")
+
+
+class StateMachineTests(unittest.TestCase):
+    def test_prompts_only_after_call_persists(self):
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.step(0, MEET)
+        h.step(5)
+        self.assertEqual(h.notifier.asked, [])
+        h.step(6)  # 11s since first seen
+        self.assertEqual(len(h.notifier.asked), 1)
+        self.assertEqual(h.notifier.asked[0][1], "Standup")
+        h.step(1)  # answer arrives
+        self.assertEqual(h.w.state, watch.RECORDING)
+        self.assertEqual(h.recordings[0].title, "Standup")
+
+    def test_brief_mic_use_never_prompts(self):
+        h = Harness({})
+        h.step(0, MEET)
+        h.step(5, None)
+        h.step(20)
+        self.assertEqual(h.notifier.asked, [])
+
+    def test_ignore_means_no_repeat_until_call_ends(self):
+        h = Harness({"Call detected: record it?": ["ignore"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        self.assertEqual(h.w.state, watch.IGNORED)
+        for _ in range(10):
+            h.step(5)
+        self.assertEqual(len(h.notifier.asked), 1)
+        h.step(5, None)
+        h.step(31)
+        self.assertEqual(h.w.state, watch.IDLE)
+
+    def test_dismissed_prompt_counts_as_ignore(self):
+        h = Harness({"Call detected: record it?": [""]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        self.assertEqual(h.w.state, watch.IGNORED)
+        self.assertEqual(h.recordings, [])
+
+    def test_does_not_prompt_when_another_recording_runs(self):
+        h = Harness({})
+        h.external = True
+        h.step(0, MEET)
+        h.step(60)
+        self.assertEqual(h.notifier.asked, [])
+
+    def test_end_of_call_asks_then_stops_and_reports(self):
+        h = Harness({"Call detected: record it?": ["record"], "Call ended": ["stop"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        self.assertEqual(h.w.state, watch.RECORDING)
+        h.step(5, None)
+        h.step(10)  # call gone for 15s: not over yet
+        self.assertEqual([t for t, *_ in h.notifier.asked], ["Call detected: record it?"])
+        h.step(20)  # 35s: over -> asks
+        self.assertEqual(h.notifier.asked[-1][0], "Call ended")
+        h.step(1)   # answer: stop
+        self.assertTrue(h.recordings[0].stopping)
+        h.step(1)   # fake pipeline already finished
+        self.assertEqual(h.w.state, watch.IGNORED)
+        self.assertIn(("Meeting notes ready", "/notes/meeting_summary.md"), h.notifier.infos)
+
+    def test_keep_recording_asks_once(self):
+        h = Harness({"Call detected: record it?": ["record"], "Call ended": ["keep"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        h.step(5, None)
+        h.step(40)
+        h.step(1)
+        for _ in range(10):
+            h.step(10)
+        asked = [t for t, *_ in h.notifier.asked]
+        self.assertEqual(asked.count("Call ended"), 1)
+        self.assertFalse(h.recordings[0].stopping)
+
+    def test_auto_stop(self):
+        cfg = watch.Config(start_after=10, end_after=30, auto_stop=True)
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.w.cfg = cfg
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        h.step(5, None)
+        h.step(40)
+        self.assertTrue(h.recordings[0].stopping)
+        self.assertNotIn("Call ended", [t for t, *_ in h.notifier.asked])
+
+    def test_call_resuming_cancels_end_prompt(self):
+        h = Harness({"Call detected: record it?": ["record"], "Call ended": []})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        h.step(5, None)
+        h.step(40)
+        prompt = h.w.end_prompt
+        self.assertIsNotNone(prompt)
+        h.step(5, MEET)
+        self.assertTrue(prompt.cancelled)
+        self.assertIsNone(h.w.end_prompt)
+
+    def test_shutdown_stops_active_recording(self):
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        h.w.shutdown()
+        self.assertTrue(h.recordings[0].stopping)
+
+
+if __name__ == "__main__":
+    unittest.main()

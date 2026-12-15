@@ -71,3 +71,17 @@
 # Create a token at https://huggingface.co/settings/tokens
 # Accept model conditions at https://huggingface.co/pyannote/speaker-diarization-3.1
 #HF_TOKEN=hf_...
+
+# Summarizer backend: ollama (local, default) or claude (headless Claude Code: draft + review).
+# claude needs `claude auth login` once and sends transcript text only.
+#SUMMARIZER=ollama
+#CLAUDE_MODEL=haiku
+#SUMMARY_REVIEW=1
+
+# Whisper speed on CPU-only machines: beam 1-2 is much faster than the default 5; VAD skips silence.
+#WHISPER_BEAM_SIZE=5
+#WHISPER_VAD=0
+
+# Call watcher (hushnote watch): see README
+#WATCH_AUTO_STOP=0
+#WATCH_TITLE_REGEX='^Meet\b|Google Meet|\bZoom\b|Microsoft Teams|\bHuddle\b'

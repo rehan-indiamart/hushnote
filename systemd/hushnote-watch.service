@@ -1,0 +1,21 @@
+[Unit]
+Description=HushNote call watcher (offers to record Meet, Zoom and Teams calls)
+Documentation=https://github.com/rehan-indiamart/hushnote
+
+[Service]
+Type=simple
+# @HUSHNOTE@ is replaced with the checkout path by scripts/install-service.sh
+ExecStart=@HUSHNOTE@/hushnote watch
+WorkingDirectory=@HUSHNOTE@
+Restart=on-failure
+RestartSec=15
+# Defaults for a single-user X11 desktop; notify-send and wmctrl need them.
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+# Transcription and summarising run as children of this service: keep them from slowing your calls.
+Nice=10
+# Stopping or restarting the watcher must not kill a recording that is still being processed.
+KillMode=process
+
+[Install]
+WantedBy=default.target

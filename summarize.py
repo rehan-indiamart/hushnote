@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 
 """
-Meeting summarization script using Ollama
-Takes transcription text and generates meeting notes, summaries, and action items
+Meeting summarization script.
+
+Backends:
+  ollama  Local model through Ollama (default, fully offline).
+  claude  Headless Claude Code CLI (`claude -p`). Two passes: a draft that cites
+          transcript timestamps, then a review that drops banter and anything
+          the cited excerpts do not support. Only text is sent, never audio.
+
+Takes transcription text and generates meeting notes, summaries, and action items.
 """
 
 import argparse
 import json
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
-try:
-    import requests
-except ImportError:
-    print("Error: requests library not installed", file=sys.stderr)
-    print("Install with: pip install requests", file=sys.stderr)
-    sys.exit(1)
-
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_CLAUDE_MODEL = "haiku"
 
 SUMMARY_PROMPT = """You are an assistant that writes concise meeting notes from transcripts.
 
@@ -45,6 +49,240 @@ Transcription:
 Use markdown headings and bullet points. Do not wrap your response in a code block."""
 
 
+# ---------------------------------------------------------------------------
+# Claude backend: draft + review
+# ---------------------------------------------------------------------------
+
+CLAUDE_SYSTEM = (
+    "You turn meeting transcripts into concise, accurate notes. "
+    "Reply with markdown only, no preamble and no code fences."
+)
+
+DRAFT_PROMPT = """Write meeting notes from the transcript below.
+{meta}{notes_block}
+Rules:
+- Ignore small talk, greetings, jokes, audio or connection trouble, scheduling chatter and anything unrelated to the meeting's purpose.
+- Be specific. Prefer names, numbers and concrete outcomes over generic phrasing.
+- Only list an action item if someone clearly committed to it. Include owner and deadline when stated.
+- The user's own notes (if any) mark what mattered to them: cover those points first.
+{cite_rule}
+Use exactly these sections (omit Decisions or Action Items if there are none):
+## Summary
+2-3 sentences: what the meeting was about and what was concluded.
+## Discussion
+Bullets of the substantive topics.
+## Decisions
+Bullets.
+## Action Items
+- [ ] Task (owner, deadline)
+## Participants
+Names or roles, only if stated.
+
+Transcript:
+{transcript}
+"""
+
+REVIEW_PROMPT = """You are reviewing a draft of meeting notes. Edit it and return the final notes.
+{meta}{notes_block}
+Edit rules:
+- Remove banter, greetings, tooling or connection chatter, repeated points and anything off-topic.
+- Remove or correct any claim that the source excerpts do not support. Do not add new topics.
+- Keep an action item only if someone clearly committed to it; make sure it has an owner when one is stated.
+- If something is plausible but unclear, keep it and append (unclear) rather than guessing.
+- Keep the same sections and the (mm:ss) citations on bullets that have them.
+- Return only the final notes.
+
+Draft:
+{draft}
+
+Source {source_label}:
+{source}
+"""
+
+CITE_RULE = (
+    "- End each Discussion, Decision and Action Item bullet with the (mm:ss) timestamp "
+    "of the transcript line it comes from, e.g. (12:30). Use only timestamps that appear in the transcript.\n"
+)
+
+FILLER_RE = re.compile(r"\b(?:um+|uh+|uhm+|erm+|hmm+)\b[,.]?\s*", re.IGNORECASE)
+CITE_RE = re.compile(r"\((\d{1,3}):(\d{2})\)")
+
+
+def clean_text(text: str) -> str:
+    """Drop filler words and collapse whitespace."""
+    return re.sub(r"[ \t]+", " ", FILLER_RE.sub("", text)).strip()
+
+
+def fmt_ts(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def load_segments(txt_path: Path):
+    """Return Whisper segments from the <stem>.segments.json sidecar, or None."""
+    sidecar = txt_path.with_suffix(".segments.json")
+    if not sidecar.exists():
+        return None
+    try:
+        data = json.loads(sidecar.read_text())
+    except (OSError, ValueError):
+        return None
+    segments = data.get("segments") if isinstance(data, dict) else data
+    if not segments:
+        return None
+    return [s for s in segments if isinstance(s, dict) and "start" in s and "text" in s]
+
+
+def compact_lines(segments, window: float = 30.0):
+    """Group segments into ~window-second lines: [(start_seconds, text)]."""
+    lines, start, buf = [], None, []
+    for seg in segments:
+        text = clean_text(str(seg["text"]))
+        if not text:
+            continue
+        if start is not None and float(seg["start"]) - start >= window:
+            lines.append((start, " ".join(buf)))  # this segment opens the next line
+            start, buf = None, []
+        if start is None:
+            start = float(seg["start"])
+        buf.append(text)
+    if buf:
+        lines.append((start if start is not None else 0.0, " ".join(buf)))
+    return lines
+
+
+def render_lines(lines) -> str:
+    return "\n".join(f"[{fmt_ts(t)}] {text}" for t, text in lines)
+
+
+def excerpts_for(draft: str, lines, context: int = 1) -> str:
+    """Transcript lines near each (mm:ss) citation in the draft, in order, without repeats."""
+    if not lines:
+        return ""
+    wanted = set()
+    for m in CITE_RE.finditer(draft):
+        t = int(m.group(1)) * 60 + int(m.group(2))
+        # last line starting at or before t
+        idx = 0
+        for i, (start, _) in enumerate(lines):
+            if start <= t:
+                idx = i
+            else:
+                break
+        for j in range(max(0, idx - context), min(len(lines), idx + context + 1)):
+            wanted.add(j)
+    return render_lines([lines[j] for j in sorted(wanted)])
+
+
+def meta_block(title: str) -> str:
+    return f"Meeting title: {title}\n" if title else ""
+
+
+def notes_block(notes: str) -> str:
+    return f"\nThe user's own notes from the meeting:\n{notes.strip()}\n" if notes.strip() else ""
+
+
+def run_claude(prompt: str, model: str, claude_bin: str, timeout: int = 600) -> str:
+    """Run one headless, tool-less Claude call and return the text result."""
+    state_dir = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "hushnote" / "claude-cwd"
+    state_dir.mkdir(parents=True, exist_ok=True)  # empty cwd: no CLAUDE.md or project context gets loaded
+    cmd = [
+        claude_bin, "-p",
+        "--model", model,
+        "--tools", "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--setting-sources", "",
+        "--system-prompt", CLAUDE_SYSTEM,
+        "--output-format", "json",
+    ]
+    try:
+        proc = subprocess.run(cmd, input=prompt, text=True, capture_output=True,
+                              timeout=timeout, cwd=state_dir)
+    except FileNotFoundError:
+        raise RuntimeError(f"Claude CLI not found: {claude_bin} (set CLAUDE_BIN)")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Claude call timed out after {timeout}s")
+
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError(f"Unexpected Claude output (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:300]}")
+
+    if proc.returncode != 0 or data.get("is_error"):
+        msg = str(data.get("result") or proc.stderr or "unknown error")[:300]
+        hint = " Run `claude auth login` once in a terminal." if "authenticate" in msg.lower() or "oauth" in msg.lower() else ""
+        raise RuntimeError(f"Claude call failed: {msg}.{hint}")
+
+    usage = data.get("usage") or {}
+    cached = (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+    print(
+        f"  tokens in={usage.get('input_tokens', 0)} cached={cached} out={usage.get('output_tokens', 0)}"
+        f" cost=${data.get('total_cost_usd', 0) or 0:.4f}",
+        file=sys.stderr,
+    )
+    return str(data.get("result", ""))
+
+
+def summarize_claude(
+    transcription_file: Path,
+    transcription: str,
+    model: str,
+    claude_bin: str,
+    notes: str = "",
+    title: str = "",
+    review: bool = True,
+) -> dict:
+    segments = load_segments(transcription_file)
+    lines = compact_lines(segments) if segments else []
+    cited = bool(lines)
+    transcript = render_lines(lines) if cited else clean_text(transcription)
+
+    print(f"Drafting notes with Claude ({model})...", file=sys.stderr)
+    draft = _strip_code_fence(run_claude(
+        DRAFT_PROMPT.format(
+            meta=meta_block(title),
+            notes_block=notes_block(notes),
+            cite_rule=CITE_RULE if cited else "",
+            transcript=transcript,
+        ),
+        model, claude_bin,
+    ))
+    result = {"summary": draft, "draft": draft}
+    if not review:
+        return result
+
+    # Review sees only the cited excerpts when timestamps exist, else the whole transcript.
+    source = excerpts_for(draft, lines) if cited else transcript
+    label = "excerpts" if cited and source else "transcript"
+    if not source:
+        source, label = transcript, "transcript"
+
+    print("Reviewing draft (removing banter and unsupported points)...", file=sys.stderr)
+    try:
+        final = _strip_code_fence(run_claude(
+            REVIEW_PROMPT.format(
+                meta=meta_block(title),
+                notes_block=notes_block(notes),
+                draft=draft,
+                source_label=label,
+                source=source,
+            ),
+            model, claude_bin,
+        ))
+    except RuntimeError as e:
+        print(f"Warning: review pass failed, keeping the draft. {e}", file=sys.stderr)
+        return result
+    if final:
+        result["summary"] = final
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Ollama backend
+# ---------------------------------------------------------------------------
+
 def query_ollama(prompt: str, model: str = "llama3.1:8b", ollama_url: str = DEFAULT_OLLAMA_URL) -> str:
     """
     Query Ollama API for text generation
@@ -57,6 +295,13 @@ def query_ollama(prompt: str, model: str = "llama3.1:8b", ollama_url: str = DEFA
     Returns:
         Generated text response
     """
+    try:
+        import requests
+    except ImportError:
+        print("Error: requests library not installed", file=sys.stderr)
+        print("Install with: pip install requests", file=sys.stderr)
+        sys.exit(1)
+
     try:
         response = requests.post(
             f"{ollama_url}/api/generate",
@@ -108,7 +353,6 @@ def summarize_meeting(
 
 def _strip_code_fence(text: str) -> str:
     """Strip wrapping code fences that models sometimes add around markdown output."""
-    import re
     # Match optional language tag: ```markdown or ```md or just ```
     text = text.strip()
     text = re.sub(r"^```[a-z]*\n", "", text)
@@ -128,8 +372,15 @@ def save_summary(result: dict, output_file: str, format: str):
     print(f"Summary saved to: {output_path}", file=sys.stderr)
 
 
+def env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Summarize meeting transcription using Ollama")
+    parser = argparse.ArgumentParser(description="Summarize meeting transcription (Ollama or Claude)")
     parser.add_argument("transcription_file", help="Path to transcription file (.txt or .json)")
     parser.add_argument("-m", "--model", default="llama3.1:8b",
                        help="Ollama model to use (default: llama3.1:8b)")
@@ -140,7 +391,19 @@ def main():
                        help="Output format (default: md)")
     parser.add_argument("-o", "--output",
                        help="Output file (default: transcription_file_summary.md)")
-
+    parser.add_argument("-b", "--backend", choices=["ollama", "claude"],
+                       default=os.environ.get("SUMMARIZER", "ollama") or "ollama",
+                       help="Summarizer backend (default: $SUMMARIZER or ollama)")
+    parser.add_argument("--claude-model",
+                       default=os.environ.get("CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL,
+                       help=f"Claude model alias for the claude backend (default: {DEFAULT_CLAUDE_MODEL})")
+    parser.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN") or "claude",
+                       help="Claude CLI executable (default: claude)")
+    parser.add_argument("--notes", help="File with your own notes from the meeting (claude backend)")
+    parser.add_argument("--title", default="", help="Meeting title (claude backend)")
+    parser.add_argument("--no-review", action="store_true",
+                       default=not env_flag("SUMMARY_REVIEW", True),
+                       help="Skip the review pass (claude backend)")
 
     args = parser.parse_args()
 
@@ -161,11 +424,25 @@ def main():
 
     # Generate summary
     try:
-        result = summarize_meeting(
-            transcription,
-            model=args.model,
-            ollama_url=args.ollama_url,
-        )
+        if args.backend == "claude":
+            notes = ""
+            if args.notes and Path(args.notes).is_file():
+                notes = Path(args.notes).read_text()
+            result = summarize_claude(
+                Path(args.transcription_file),
+                transcription,
+                model=args.claude_model,
+                claude_bin=args.claude_bin,
+                notes=notes,
+                title=args.title,
+                review=not args.no_review,
+            )
+        else:
+            result = summarize_meeting(
+                transcription,
+                model=args.model,
+                ollama_url=args.ollama_url,
+            )
 
         # Save results
         save_summary(result, output_file, args.format)
