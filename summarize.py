@@ -77,7 +77,7 @@ Rules:
 - Never write a section only to say it is empty: omit it instead.
 - Only list an action item if someone clearly committed to it. Include owner and deadline when stated.
 - The user's own notes (if any) mark what mattered to them: cover those points first.
-{cite_rule}
+{cite_rule}{extra_rules}
 Use exactly these sections (omit Decisions or Action Items if there are none):
 ## Summary
 2-3 sentences: what the meeting was about and what was concluded.
@@ -110,6 +110,28 @@ Draft:
 
 Source {source_label}:
 {source}
+"""
+
+PARTIAL_RULE = (
+    "- The text below mixes condensed notes of earlier parts of the meeting with the raw transcript of "
+    "the rest. Merge points that repeat across parts, and keep the (mm:ss) timestamps already on them.\n"
+)
+
+CHUNK_PROMPT = """These are notes for one part ({span}) of a longer meeting; other parts are handled separately.
+{meta}
+Rules:
+- Ignore small talk, greetings, jokes, audio or connection trouble and anything unrelated to the meeting's purpose.
+- Be specific: names, numbers, concrete outcomes. Do not pad.
+- Only list an action item if someone clearly committed to it; include owner and deadline when stated.
+- End every bullet with the (mm:ss) timestamp of the transcript line it comes from, e.g. (12:30).
+- If nothing in this part is substantive (only chatter, audio trouble or unintelligible text), reply with exactly: NONE
+- Otherwise reply with bullets under these headings and omit a heading with nothing under it:
+### Topics
+### Decisions
+### Action items
+
+Transcript part:
+{transcript}
 """
 
 CITE_RULE = (
@@ -215,6 +237,46 @@ def drop_empty_sections(text: str) -> str:
     return "\n".join(out).strip()
 
 
+def chunk_notes(lines, span: str, model: str, claude_bin: str, title: str = "") -> str:
+    """Condensed, cited notes for one part of a long meeting (one Claude call)."""
+    return _strip_code_fence(run_claude(
+        CHUNK_PROMPT.format(span=span, meta=meta_block(title), transcript=render_lines(lines)),
+        model, claude_bin))
+
+
+def load_chunk_parts(chunks_dir):
+    """[(start_s, end_s, notes or None)] for the chunks that finished transcribing, in order."""
+    parts = []
+    for p in sorted(Path(chunks_dir).glob("chunk_*.json")):
+        try:
+            info = json.loads(p.read_text())
+            notes_file = p.with_suffix(".notes.md")
+            notes = notes_file.read_text().strip() if notes_file.is_file() else ""
+            parts.append((float(info["start"]), float(info["end"]), notes or None))
+        except (OSError, ValueError, KeyError):
+            continue
+    return parts
+
+
+def source_with_partials(lines, parts) -> str:
+    """Condensed notes where a chunk has them, raw transcript lines for everything else."""
+    out, covered = [], set()
+    for start, end, notes in parts:
+        span = f"{fmt_ts(start)}-{fmt_ts(end)}"
+        if notes:
+            out.append(f"### {span} (condensed notes)\n{notes}")
+            covered.update(i for i, (t, _) in enumerate(lines) if start <= t < end)
+        else:
+            idx = [i for i, (t, _) in enumerate(lines) if start <= t < end]
+            covered.update(idx)
+            if idx:
+                out.append(f"### {span} (transcript)\n{render_lines([lines[i] for i in idx])}")
+    rest = [lines[i] for i in range(len(lines)) if i not in covered]
+    if rest:
+        out.append(f"### other (transcript)\n{render_lines(rest)}")
+    return "\n\n".join(out)
+
+
 def meta_block(title: str) -> str:
     return f"Meeting title: {title}\n" if title else ""
 
@@ -304,11 +366,19 @@ def summarize_claude(
     notes: str = "",
     title: str = "",
     review: bool = True,
+    chunks_dir=None,
 ) -> dict:
     segments = load_segments(transcription_file)
     lines = compact_lines(segments) if segments else []
     cited = bool(lines)
     transcript = render_lines(lines) if cited else clean_text(transcription)
+    extra_rules = ""
+    parts = load_chunk_parts(chunks_dir) if chunks_dir and cited else []
+    if any(notes for _, _, notes in parts):
+        # Long meeting that was condensed while it was still running: the draft starts from those notes
+        transcript = source_with_partials(lines, parts)
+        extra_rules = PARTIAL_RULE
+        print(f"Using condensed notes for {sum(1 for p in parts if p[2])} of {len(parts)} parts.", file=sys.stderr)
 
     print(f"Drafting notes with Claude ({model})...", file=sys.stderr)
     draft = _strip_code_fence(run_claude(
@@ -316,6 +386,7 @@ def summarize_claude(
             meta=meta_block(title),
             notes_block=notes_block(notes),
             cite_rule=CITE_RULE if cited else "",
+            extra_rules=extra_rules,
             transcript=transcript,
         ),
         model, claude_bin,
@@ -477,6 +548,8 @@ def main():
     parser.add_argument("--notes", action="append", default=[],
                        help="File with your own notes (claude backend); repeat for several, e.g. a daily note")
     parser.add_argument("--title", default="", help="Meeting title (claude backend)")
+    parser.add_argument("--chunks-dir", default=None,
+                       help="Folder of live-transcription chunks; their condensed notes seed the draft (claude backend)")
     parser.add_argument("--no-review", action="store_true",
                        default=not env_flag("SUMMARY_REVIEW", True),
                        help="Skip the review pass (claude backend)")
@@ -511,6 +584,7 @@ def main():
                 notes=notes,
                 title=args.title,
                 review=not args.no_review,
+                chunks_dir=args.chunks_dir,
             )
         else:
             result = summarize_meeting(

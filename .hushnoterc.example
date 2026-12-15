@@ -76,6 +76,11 @@
 # claude needs `claude auth login` once and sends transcript text only.
 #SUMMARIZER=ollama
 #CLAUDE_MODEL=haiku
+# Live transcription: cut and transcribe a chunk every N minutes while the meeting is still going, at low
+# priority, so the notes are ready minutes (not an hour) after it ends. 0 turns it off.
+#CHUNK_MINUTES=10
+#LIVE_THREADS=3          # Whisper threads during the meeting; the rest of the CPU stays with the call
+#PARTIAL_NOTES_AFTER=25  # claude summarizer: condense each chunk once the meeting passes this many minutes
 #HUSHNOTE_CLAUDE_EFFORT=low     # low|medium|high|xhigh|max, or "default". Low avoids hidden thinking tokens.
 #SUMMARY_REVIEW=1
 

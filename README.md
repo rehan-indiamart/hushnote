@@ -163,6 +163,38 @@ record → WAV
        → delete untrimmed MP3 (keep with --keep-untrimmed)
 ```
 
+### Live transcription (chunked)
+
+Transcribing a long meeting after it ends is slow on a CPU (about 0.85x real time with the `small` model: roughly
+90 minutes for a 108-minute call). So `hushnote full` transcribes while the meeting is still running:
+
+```
+record ──► meeting.wav (growing)
+             │  every CHUNK_MINUTES, cut at the quietest moment (no split words)
+             ▼
+        chunks/chunk_000.json, chunk_001.json ...   transcribed at low priority, LIVE_THREADS threads
+             │  past PARTIAL_NOTES_AFTER minutes: one short Claude call per chunk -> chunk_NNN.notes.md
+             ▼
+   recording stops ──► transcribe only the tail ──► meeting.txt + meeting.segments.json ──► summary
+```
+
+- The notes appear minutes after the call ends instead of an hour later; the exact saving depends on how much
+  idle CPU the call leaves (a `nice`d process only uses what Chrome and Meet do not).
+- The summary of a long meeting starts from the condensed chunk notes (plus the raw transcript of any chunk
+  without notes), then the usual review pass checks it against the real transcript. Meetings shorter than
+  `PARTIAL_NOTES_AFTER` minutes are summarised in one pass exactly as before.
+- If a chunk fails, or the chunking process dies, `hushnote full` falls back to transcribing the whole recording.
+  The WAV stays on disk until the notes are written, and each finished chunk is a small JSON file, so a crash
+  loses at most the current chunk.
+- Turn it off with `CHUNK_MINUTES=0` or `hushnote full --no-chunks`. It is skipped with `--diarize`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CHUNK_MINUTES` | `10` | Chunk length; `0` = off |
+| `LIVE_THREADS` | `3` | Whisper threads while the meeting runs (all cores are used once it ends) |
+| `PARTIAL_NOTES_AFTER` | `25` | Minutes into a meeting when per-chunk Claude notes start; `0` = never |
+| `SUMMARY_PARTIALS` | `1` | `0` = never condense chunks while recording |
+
 ## Output
 
 Recordings are organized by date and meeting:

@@ -57,7 +57,8 @@ def transcribe_audio(
     model_size: str = "base",
     device: str = "auto",
     language: str = None,
-    output_format: str = "txt"
+    output_format: str = "txt",
+    cpu_threads: int = 0,
 ) -> dict:
     """
     Transcribe an audio file using faster-whisper
@@ -68,6 +69,7 @@ def transcribe_audio(
         device: Device to use (cpu, cuda, auto)
         language: Language code (None for auto-detect)
         output_format: Output format (txt, json, srt, vtt)
+        cpu_threads: CPU threads for Whisper (0 = library default; WHISPER_THREADS overrides the default)
 
     Returns:
         dict with transcription results
@@ -88,9 +90,11 @@ def transcribe_audio(
     # Fall back to int8 on CPU if CUDA is not available.
     compute_type = "int8_float16" if device == "cuda" else "int8"
 
+    threads = cpu_threads or int(os.environ.get("WHISPER_THREADS") or 0)
+
     def _load_model(dev, ctype):
         print(f"Loading Whisper model: {model_size} on {dev} ({ctype})", file=sys.stderr)
-        return WhisperModel(model_size, device=dev, compute_type=ctype)
+        return WhisperModel(model_size, device=dev, compute_type=ctype, cpu_threads=threads)
 
     def _run_transcription(mdl):
         # CPU-only machines can trade a little accuracy for speed: WHISPER_BEAM_SIZE=1 is ~2-3x faster,

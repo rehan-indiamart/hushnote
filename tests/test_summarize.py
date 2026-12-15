@@ -90,6 +90,48 @@ class SummarizeTests(unittest.TestCase):
         self.assertNotIn("[45:00]", review_prompt)
         self.assertLess(len(review_prompt), len(draft_prompt))
 
+    def make_chunks(self, with_notes=(0, 1)):
+        """Three 20-minute chunks over make_meeting's hour of 30 s lines; notes only for `with_notes`."""
+        d = self.tmp / "chunks"
+        d.mkdir()
+        for i in range(3):
+            (d / f"chunk_{i:03d}.json").write_text(json.dumps(
+                {"index": i, "start": i * 1200.0, "end": (i + 1) * 1200.0, "segments": []}))
+            if i in with_notes:
+                (d / f"chunk_{i:03d}.notes.md").write_text(f"- NOTE-FOR-CHUNK-{i} (0{i}:10)\n")
+        return d
+
+    def test_condensed_notes_replace_the_raw_transcript_of_their_chunks(self):
+        txt = make_meeting(self.tmp)
+        d = self.make_chunks()
+        proc, out = self.run_cli(txt, "--chunks-dir", str(d))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        draft_prompt, review_prompt = self.prompts()
+        self.assertIn("NOTE-FOR-CHUNK-0", draft_prompt)
+        self.assertIn("NOTE-FOR-CHUNK-1", draft_prompt)
+        self.assertNotIn("[10:00]", draft_prompt)          # inside chunk 0: only its notes are sent
+        self.assertIn("[41:00]", draft_prompt)             # chunk 2 had no notes: raw transcript
+        self.assertIn("Merge points that repeat", draft_prompt)
+        self.assertIn("[31:00]", review_prompt)            # the review still checks the real transcript
+
+    def test_chunks_without_any_notes_behave_like_a_normal_run(self):
+        txt = make_meeting(self.tmp)
+        d = self.make_chunks(with_notes=())
+        proc, _ = self.run_cli(txt, "--chunks-dir", str(d))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        draft_prompt = self.prompts()[0]
+        self.assertIn("[10:00]", draft_prompt)
+        self.assertNotIn("condensed notes", draft_prompt)
+
+    def test_chunk_notes_prompt_names_the_span_and_cites(self):
+        lines = [(1300.0, "we agreed to ship on friday")]
+        text = summarize.chunk_notes(lines, "21:40-31:50", "haiku", str(self.bin), "Release sync")
+        self.assertTrue(text)
+        prompt = self.prompts()[0]
+        self.assertIn("21:40-31:50", prompt)
+        self.assertIn("[21:40] we agreed to ship on friday", prompt)
+        self.assertIn("(mm:ss)", prompt)
+
     def test_flags_keep_the_call_lean(self):
         txt = make_meeting(self.tmp)
         self.run_cli(txt)

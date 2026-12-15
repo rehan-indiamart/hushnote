@@ -29,6 +29,13 @@ export SUMMARY_REVIEW="${SUMMARY_REVIEW:-1}"    # 0 = skip the review pass (clau
 # Obsidian: when set, the day's daily note is read as your notes, and each summary is written to the vault
 export OBSIDIAN_VAULT="${OBSIDIAN_VAULT:-}"
 export OBSIDIAN_MEETINGS_DIR="${OBSIDIAN_MEETINGS_DIR:-Meetings}"
+# Live transcription: while recording, cut a chunk every N minutes at a quiet moment and transcribe it at
+# low priority, so little is left to do when the meeting ends. 0 = off (one transcription after the meeting).
+export CHUNK_MINUTES="${CHUNK_MINUTES:-10}"
+export LIVE_THREADS="${LIVE_THREADS:-3}"                 # Whisper threads while the meeting is still running
+export PARTIAL_NOTES_AFTER="${PARTIAL_NOTES_AFTER:-25}"  # minutes into a meeting when per-chunk Claude notes begin (0 = never)
+export SUMMARY_PARTIALS="${SUMMARY_PARTIALS:-1}"         # 0 = never condense chunks while recording (claude backend)
+HN_LIVE_PID=""                                            # background live-transcription process, if any
 PROCESS_TIMEOUT="${PROCESS_TIMEOUT:-7200}"  # Max seconds for process/process-last (default: 2h)
 TRIM_NOISE_DB="${TRIM_NOISE_DB:--35}"       # dB threshold for silence detection (default: -35)
 TRIM_MIN_SILENCE="${TRIM_MIN_SILENCE:-60}"  # Minimum silence duration in seconds (default: 60)
@@ -119,6 +126,7 @@ Options:
     --no-compress       Skip MP3 compression (keep WAV only)
     --keep-wav          Keep WAV file after compression (default: delete WAV)
     --no-trim           Skip silent tail trimming
+    --no-chunks         Do not transcribe in chunks while recording (see CHUNK_MINUTES)
     --keep-untrimmed    Keep full MP3 alongside trimmed version (default: delete)
     --keep-trimmed      Keep trimmed MP3 after transcription (default: keep)
     --clean             Delete ALL audio files (WAV and MP3), keep only text
@@ -134,6 +142,9 @@ Environment Variables:
     CLAUDE_BIN          Claude CLI executable (default: claude)
     HUSHNOTE_CLAUDE_EFFORT       Claude effort level for summaries: low (default), medium, high, xhigh, max, default
     SUMMARY_REVIEW      Set to 0 to skip the review pass with SUMMARIZER=claude (default: 1)
+    CHUNK_MINUTES       Transcribe in chunks of this many minutes while recording; 0 = off (default: 10)
+    LIVE_THREADS        Whisper threads used while the meeting is still running (default: 3)
+    PARTIAL_NOTES_AFTER Minutes into a meeting when per-chunk Claude notes begin; 0 = never (default: 25)
     LOG_MAX_KB          Per-day log size where only warnings, errors and timings are still written (default: 256)
     LOG_KEEP_DAYS       Days of daily logs to keep (default: 14)
     HUSHNOTE_NOTIFY     Set to 0 to turn off failure notifications (default: 1)
@@ -403,6 +414,8 @@ summarize_meeting() {
         local notes_file
         notes_file="$(dirname "$transcription_file")/notes.md"
         [ -f "$notes_file" ] && cmd+=(--notes "$notes_file")
+        # Chunks condensed while the meeting was running seed the draft of a long meeting
+        [ -d "$(dirname "$transcription_file")/chunks" ] && cmd+=(--chunks-dir "$(dirname "$transcription_file")/chunks")
         if [ -n "$OBSIDIAN_VAULT" ]; then
             # The meeting day's Obsidian daily note (date comes from the meeting_YYYYMMDD_HHMMSS name)
             local daily_note
@@ -464,12 +477,17 @@ full_workflow() {
     local enable_trim=true
     local keep_untrimmed=false
     local keep_trimmed=true
+    local chunk_minutes="$CHUNK_MINUTES"
 
     while [[ $# -gt 0 ]]; do
         case $1 in
             -d|--duration)
                 duration="$2"
                 shift 2
+                ;;
+            --no-chunks)
+                chunk_minutes=0
+                shift
                 ;;
             -m|--model)
                 whisper_model="$2"
@@ -549,6 +567,23 @@ full_workflow() {
     local record_args=()
     [ -n "$duration" ] && record_args+=("-d" "$duration")
     [ -n "$title" ] && record_args+=("-t" "$title")
+
+    # Live transcription: pick the recording's path up front so a follower can read the growing WAV
+    local live_dir=""
+    if [ "$enable_diarization" = false ] && awk -v n="$chunk_minutes" 'BEGIN { exit !(n ~ /^[0-9]+(\.[0-9]+)?$/ && n > 0) }'; then
+        local stamp
+        stamp=$(date +%Y%m%d_%H%M%S)
+        live_dir="${RECORDINGS_DIR:-./recordings}/${stamp%%_*}/meeting_${stamp}"
+        mkdir -p "$live_dir"
+        rm -f "${live_dir}/live.done"
+        record_args+=("-o" "${live_dir}/meeting_${stamp}.wav")
+        local live_args=(follow "${live_dir}/meeting_${stamp}.wav" --chunk-minutes "$chunk_minutes"
+                         -m "$whisper_model" --parent-pid "$$" --title "$title")
+        [ -n "$whisper_language" ] && live_args+=(-l "$whisper_language")
+        "$PYTHON" "${SCRIPT_DIR}/live.py" "${live_args[@]}" &
+        HN_LIVE_PID=$!
+        log_info "Live transcription on: a chunk every ${chunk_minutes} min, at low priority"
+    fi
 
     if [ -n "$duration" ]; then
         record_meeting "${record_args[@]}" > "$recording_result_file"
@@ -714,51 +749,75 @@ full_workflow() {
     else
         # Standard workflow without diarization
 
-        # Step 2: Compress WAV → MP3 and delete WAV
-        local mp3_file=""
+        local mp3_file="" trimmed_file="" transcription_file=""
         local transcribe_source="$audio_file"
-        if [ "$clean_all" = true ]; then
-            log_info "Step 2/5: Skipping compression (--clean mode, audio will be deleted)"
-        elif [ "$enable_compression" = true ]; then
-            log_info "Step 2/5: Compressing audio to MP3..."
-            if [ "$keep_wav" = true ]; then
-                mp3_file=$(compress_audio "$audio_file")
+
+        # Live transcription: the recording is over, so only the unprocessed tail is left
+        local chunk_ok=false
+        if [ -n "$HN_LIVE_PID" ]; then
+            touch "${live_dir}/live.done"
+            log_info "Step 2/5: Finishing live transcription..."
+            hn_step_start
+            local live_exit=0
+            wait "$HN_LIVE_PID" || live_exit=$?
+            HN_LIVE_PID=""
+            if [ "$live_exit" -eq 0 ] && [ -f "${audio_file%.*}.txt" ]; then
+                chunk_ok=true
+                transcription_file="${audio_file%.*}.txt"
+                hn_step_perf transcribe "mode=live model=$whisper_model"
+                log_success "Transcription complete (live): $transcription_file"
+                echo ""
             else
-                mp3_file=$(compress_audio "$audio_file" --delete-wav)
+                log_warn "Live transcription incomplete (exit $live_exit): transcribing the whole recording instead"
             fi
-            if [ -n "$mp3_file" ] && [ -f "$mp3_file" ]; then
-                transcribe_source="$mp3_file"
+        fi
+
+        if [ "$chunk_ok" != true ]; then
+            # Step 2: Compress WAV → MP3 and delete WAV
+            mp3_file=""
+                        if [ "$clean_all" = true ]; then
+                log_info "Step 2/5: Skipping compression (--clean mode, audio will be deleted)"
+            elif [ "$enable_compression" = true ]; then
+                log_info "Step 2/5: Compressing audio to MP3..."
+                if [ "$keep_wav" = true ]; then
+                    mp3_file=$(compress_audio "$audio_file")
+                else
+                    mp3_file=$(compress_audio "$audio_file" --delete-wav)
+                fi
+                if [ -n "$mp3_file" ] && [ -f "$mp3_file" ]; then
+                    transcribe_source="$mp3_file"
+                fi
+                echo ""
             fi
+
+            # Step 3: Trim silent tail
+            trimmed_file=""
+            if [ "$enable_trim" = true ] && [ -f "$transcribe_source" ]; then
+                log_info "Step 3/5: Trimming silent tail..."
+                trimmed_file=$(trim_audio "$transcribe_source")
+                if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ]; then
+                    transcribe_source="$trimmed_file"
+                fi
+                echo ""
+            fi
+
+            # Step 4: Transcribe
+            log_info "Step 4/5: Transcribing audio..."
+            local transcribe_args=()
+            [ -n "$whisper_model" ] && transcribe_args+=(-m "$whisper_model")
+            [ -n "$whisper_language" ] && transcribe_args+=(-l "$whisper_language")
+            transcription_file=$(transcribe_meeting "$transcribe_source" "${transcribe_args[@]}")
+
+            log_debug "Transcription file captured: [$transcription_file]"
+
+            if [ -z "$transcription_file" ] || [ ! -f "$transcription_file" ]; then
+                log_error "Transcription failed - file not found: $transcription_file"
+                exit 1
+            fi
+
             echo ""
+
         fi
-
-        # Step 3: Trim silent tail
-        local trimmed_file=""
-        if [ "$enable_trim" = true ] && [ -f "$transcribe_source" ]; then
-            log_info "Step 3/5: Trimming silent tail..."
-            trimmed_file=$(trim_audio "$transcribe_source")
-            if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ]; then
-                transcribe_source="$trimmed_file"
-            fi
-            echo ""
-        fi
-
-        # Step 4: Transcribe
-        log_info "Step 4/5: Transcribing audio..."
-        local transcription_file
-        local transcribe_args=()
-        [ -n "$whisper_model" ] && transcribe_args+=(-m "$whisper_model")
-        [ -n "$whisper_language" ] && transcribe_args+=(-l "$whisper_language")
-        transcription_file=$(transcribe_meeting "$transcribe_source" "${transcribe_args[@]}")
-
-        log_debug "Transcription file captured: [$transcription_file]"
-
-        if [ -z "$transcription_file" ] || [ ! -f "$transcription_file" ]; then
-            log_error "Transcription failed - file not found: $transcription_file"
-            exit 1
-        fi
-
-        echo ""
 
         # Step 5: Summarize
         log_info "Step 5/5: Generating summary..."
@@ -775,6 +834,17 @@ full_workflow() {
         fi
 
         echo ""
+
+        # Live mode left the WAV in place for the tail; compress it now that the notes are done
+        if [ "$chunk_ok" = true ] && [ "$clean_all" != true ] && [ "$enable_compression" = true ]; then
+            log_info "Compressing audio to MP3..."
+            if [ "$keep_wav" = true ]; then
+                mp3_file=$(compress_audio "$audio_file") || log_warn "Compression failed; the WAV was kept"
+            else
+                mp3_file=$(compress_audio "$audio_file" --delete-wav) || log_warn "Compression failed; the WAV was kept"
+            fi
+            echo ""
+        fi
 
         # Cleanup audio
         if [ "$clean_all" = true ]; then
@@ -1493,6 +1563,7 @@ hn_on_exit() {
         record|transcribe|summarize|diarize|label|apply-labels|trim|compress|process|process-last|full|catchup) ;;
         *) exit "$code" ;;
     esac
+    [ -n "$HN_LIVE_PID" ] && kill "$HN_LIVE_PID" 2>/dev/null
     hn_log RUN main "cmd=$HN_CMD exit=$code secs=$(( SECONDS - HN_START ))"
     # 130/143: stopped by the user or by shutdown, not a failure
     if [ "$code" -ne 0 ] && [ "$code" -ne 130 ] && [ "$code" -ne 143 ]; then
