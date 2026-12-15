@@ -2,7 +2,9 @@
 
 **Privacy-first meeting transcription and voice-to-text tool for Linux**
 
-HushNote is a local-only, offline-capable voice transcription and meeting summarization tool. All processing happens on your machine using local AI models — no cloud services, no data sharing, complete privacy.
+HushNote is a local-only, offline-capable voice transcription and meeting summarization tool. By default all processing happens on your machine using local AI models — no cloud services, no data sharing. Audio never leaves your machine. If you opt in to the Claude summarizer, only the transcript text is sent.
+
+> **This is a fork** of [peteonrails/hushnote](https://github.com/peteonrails/hushnote) (MIT). It adds an optional Claude summarizer with a review pass, a call watcher that offers to record Meet/Zoom/Teams calls, and a login service for it. Everything is opt-in; with no extra configuration it behaves like upstream.
 
 ## Features
 
@@ -11,9 +13,11 @@ HushNote is a local-only, offline-capable voice transcription and meeting summar
 - **✂️ Silent Tail Trimming**: Automatically detects and removes silent tails from recordings (e.g. when you forget to stop recording) using binary search — fast regardless of file length
 - **👥 Speaker Diarization**: Identify who spoke when with interactive speaker labeling
 - **🤖 AI Summarization**: Generate structured meeting notes using Ollama — summary, discussion points, decisions, and action items (only when genuinely present)
+- **🧠 Claude Summarizer (optional)**: Draft with timestamp citations, then a review pass that drops banter and unsupported points; steered by your own notes and the meeting title
+- **📞 Call Watcher (optional)**: Notices Zoom, Teams, Slack huddles and Google Meet calls and asks before recording; runs as a login service
 - **📋 Status & Catchup**: See which recordings are pending, partially processed, or complete; automatically process any that got missed
 - **🔗 Post-Summary Hook**: Run any script after summarization completes — upload to Outline, Notion, a webhook, or anything else
-- **🔒 100% Private**: All processing happens locally — no internet required after setup
+- **🔒 Private by default**: All processing happens locally — no internet required after setup (the Claude summarizer is opt-in and sends text only)
 - **⚡ GPU Acceleration**: AMD ROCm and NVIDIA CUDA supported, with automatic CPU fallback
 
 ## Installation
@@ -24,13 +28,14 @@ HushNote is a local-only, offline-capable voice transcription and meeting summar
 - Python 3.10+
 - ffmpeg
 - PulseAudio or PipeWire
-- Ollama (for summarization)
-- Optional: GPU with ROCm or CUDA
+- Ollama (for local summarization), or the Claude Code CLI for the Claude summarizer
+- Optional: GPU with ROCm or CUDA (CPU-only works, just slower)
+- For the call watcher: `pactl`, `notify-send` (libnotify-bin), and `wmctrl` for browser calls on X11
 
 ### Quick Install
 
 ```bash
-git clone https://github.com/peteonrails/hushnote.git
+git clone https://github.com/rehan-indiamart/hushnote.git   # or the upstream peteonrails/hushnote
 cd hushnote
 
 # Create a virtual environment
@@ -51,7 +56,12 @@ ollama pull llama3.1:8b
 
 # Test installation
 ./hushnote --help
+
+# Optional: run `hushnote` from anywhere (the script resolves symlinks)
+ln -s "$PWD/hushnote" ~/.local/bin/hushnote
 ```
+
+Run the tests with `python3 -m unittest discover -s tests`.
 
 **Arch/CachyOS system dependencies:**
 ```bash
@@ -80,7 +90,9 @@ cp .hushnoterc.example .hushnoterc
 | `medium` | 1.5 GB | ~1-2x realtime | Professional |
 | `large-v3` | 3 GB | ~0.5-1x realtime | Maximum accuracy |
 
-Models download automatically on first use. Language is auto-detected by default.
+Models download automatically on first use (to `HF_HOME` if set, otherwise `~/.cache/huggingface`). Language is auto-detected by default.
+
+**CPU-only machines:** the default beam size of 5 is slow without a GPU. Set `WHISPER_BEAM_SIZE=1` or `2` for a large speed-up at a small cost in accuracy, and `WHISPER_VAD=1` to skip silence. For example, a 4-core laptop works well with the `small` model, `WHISPER_BEAM_SIZE=2` and `WHISPER_VAD=1`.
 
 ## Usage
 
@@ -241,6 +253,10 @@ pactl set-default-source YOUR_SOURCE_NAME
 
 **Wrong language detected:** faster-whisper samples the first 30 seconds for language detection. If your meeting starts with silence or a different language, set `WHISPER_LANGUAGE` in `.hushnoterc`.
 
+**Claude summarizer says "Failed to authenticate":** run `claude auth login` once in a terminal. The summarizer uses the same login as the Claude Code CLI.
+
+**Call watcher never asks:** run `hushnote watch --once` during a call to see what it detects. For browser calls the window title must match `WATCH_TITLE_REGEX`, and only the active tab's title is visible. Check the service with `journalctl --user -u hushnote-watch -f`.
+
 **Ollama not responding:**
 ```bash
 systemctl status ollama
@@ -253,8 +269,8 @@ ollama list
 
 ## License
 
-MIT. See LICENSE file.
+MIT. See LICENSE file. Original work copyright Peter Jackson; fork additions copyright rehan-indiamart.
 
 ## Credits
 
-Built on top of [faster-whisper](https://github.com/guillaumekln/faster-whisper), [Ollama](https://ollama.ai), [pyannote.audio](https://github.com/pyannote/pyannote-audio), and [ffmpeg](https://ffmpeg.org).
+Forked from [peteonrails/hushnote](https://github.com/peteonrails/hushnote) by Peter Jackson. Built on top of [faster-whisper](https://github.com/guillaumekln/faster-whisper), [Ollama](https://ollama.ai), [pyannote.audio](https://github.com/pyannote/pyannote-audio), and [ffmpeg](https://ffmpeg.org).
