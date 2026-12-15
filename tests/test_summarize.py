@@ -57,6 +57,7 @@ class SummarizeTests(unittest.TestCase):
         os.environ["FAKE_DIR"] = str(self.fake_dir)
         os.environ.pop("FAKE_MODE", None)
         os.environ["XDG_STATE_HOME"] = str(self.tmp / "state")
+        os.environ["HUSHNOTE_NOTIFY"] = "0"  # the review-failure test must not pop a real desktop notification
 
     def run_cli(self, txt, *extra, mode=None):
         env = dict(os.environ)

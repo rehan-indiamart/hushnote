@@ -162,6 +162,7 @@ class BashTests(LogTestCase):
         env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", DISPLAY=":99",
                    XDG_STATE_HOME=str(self.tmp / "state"), LOG_MAX_KB="256")
         env.pop("HN_RUN", None)
+        env["HUSHNOTE_NOTIFY"] = "1"  # goes to the fake notify-send above, never the real one
         env.update(extra_env or {})
         proc = subprocess.run([str(ROOT / "hushnote"), *args], capture_output=True, text=True, env=env)
         sent = calls.read_text() if calls.exists() else ""

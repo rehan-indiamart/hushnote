@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -6,6 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import watch  # noqa: E402
+
+os.environ["HUSHNOTE_NOTIFY"] = "0"  # tests must never pop real desktop notifications
 
 
 def stream(binary, app="", corked=False):
