@@ -16,6 +16,8 @@ try:
 except ImportError:  # logging is optional
     hnlog = None
 
+import asr_prompt
+
 # libcublas is bundled with Ollama on some systems and not on the system path
 _CUDA_LIBS = os.environ.get("CUDA_LIBS", "")
 if _CUDA_LIBS and _CUDA_LIBS not in os.environ.get("LD_LIBRARY_PATH", ""):
@@ -104,6 +106,9 @@ def transcribe_audio(
             kwargs["vad_filter"] = True
         if language:
             kwargs["language"] = language
+        prompt = asr_prompt.build(os.environ)  # e.g. a Hinglish sample, so Hindi comes out in Latin letters
+        if prompt:
+            kwargs["initial_prompt"] = prompt
         segments, info = mdl.transcribe(str(audio_file), **kwargs)
         print(f"Detected language: {info.language}", file=sys.stderr)
         result_segments = []

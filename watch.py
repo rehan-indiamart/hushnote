@@ -65,6 +65,8 @@ class Config:
     end_after: float = 30.0         # seconds without a call before it counts as ended
     auto_stop: bool = False
     prompt_timeout: int = 60        # seconds the Record/Ignore prompt stays up
+    stop_grace: int = 60            # seconds to answer "Keep recording?" before the recording stops by itself
+    keep_minutes: float = 15.0      # after "Keep recording", how long before asking again
     native_apps: List[str] = field(default_factory=lambda: DEFAULT_NATIVE_APPS.split(","))
     browsers: List[str] = field(default_factory=lambda: DEFAULT_BROWSERS.split(","))
     title_regex: str = DEFAULT_TITLE_REGEX
@@ -85,6 +87,8 @@ class Config:
             end_after=float(env.get("WATCH_END_AFTER") or 30),
             auto_stop=(env.get("WATCH_AUTO_STOP") or "0").lower() in ("1", "true", "yes", "on"),
             prompt_timeout=int(env.get("WATCH_PROMPT_TIMEOUT") or 60),
+            stop_grace=int(env.get("WATCH_STOP_GRACE") or 60),
+            keep_minutes=float(env.get("WATCH_KEEP_MINUTES") or 15),
             native_apps=csv("WATCH_NATIVE_APPS", DEFAULT_NATIVE_APPS),
             browsers=csv("WATCH_BROWSERS", DEFAULT_BROWSERS),
             title_regex=env.get("WATCH_TITLE_REGEX") or DEFAULT_TITLE_REGEX,
@@ -314,7 +318,8 @@ class Watcher:
         self.call: Optional[Call] = None
         self.prompt: Optional[Prompt] = None
         self.end_prompt: Optional[Prompt] = None
-        self.end_prompt_dismissed = False
+        self.end_asked_at = 0.0
+        self.keep_until = 0.0   # after "Keep recording": no new question before this time
         self.recording = None
         self.processing: list = []  # stopped recordings still being transcribed and summarised
 
@@ -366,7 +371,7 @@ class Watcher:
             return
         if answer == "record":
             self.recording = self.recorder_factory(self.call.title if self.call else "Meeting")
-            self.end_prompt, self.end_prompt_dismissed = None, False
+            self.end_prompt, self.keep_until = None, 0.0
             self.state = RECORDING
             log("recording started")
             self.notifier.info("Recording", "Stop any time with: hushnote watch --stop")
@@ -392,26 +397,36 @@ class Watcher:
             if self.end_prompt is not None:  # the call came back (unmuted after a pause)
                 self.end_prompt.cancel()
                 self.end_prompt = None
+            self.keep_until = 0.0  # when this call ends, that is a new question
             return
         if self.cfg.auto_stop:
             log("call ended; stopping (auto-stop)")
             self._stop_and_release(now)
             return
-        if self.end_prompt is None and not self.end_prompt_dismissed:
-            log("call ended; asking whether to stop")
-            self.end_prompt = self.notifier.ask(
-                "Call ended", "Stop recording and write the notes?",
-                {"stop": "Stop and summarise", "keep": "Keep recording"}, 120)
-        elif self.end_prompt is not None:
-            answer = self.end_prompt.poll()
-            if answer is None:
+        # Stopping is the default: the recording ends unless you say "Keep recording" within stop_grace seconds
+        if self.end_prompt is None:
+            if now < self.keep_until:
                 return
-            self.end_prompt = None
-            if answer == "stop":
-                log("stopping on request")
-                self._stop_and_release(now)
-            else:
-                self.end_prompt_dismissed = True  # stay quiet; stop later with `hushnote watch --stop`
+            grace = self.cfg.stop_grace
+            log(f"call ended; stopping in {grace}s unless kept")
+            self.end_prompt = self.notifier.ask(
+                "Call ended", f"Writing the notes in {grace} s. Keep recording?",
+                {"keep": "Keep recording", "stop": "Stop now"}, grace)
+            self.end_asked_at = now
+            return
+        answer = self.end_prompt.poll()
+        if answer is None:
+            if now - self.end_asked_at < self.cfg.stop_grace:
+                return
+            self.end_prompt.cancel()
+            answer = ""  # no answer
+        self.end_prompt = None
+        if answer == "keep":
+            self.keep_until = now + self.cfg.keep_minutes * 60
+            log(f"keeping the recording; will ask again in {self.cfg.keep_minutes:g} min if the call stays over")
+        else:
+            log("stopping" + (" on request" if answer == "stop" else " (no answer)"))
+            self._stop_and_release(now)
 
     def _stop_and_release(self, now: float) -> None:
         """Stop recording, then hand the pipeline to the background so the next call is noticed at once."""

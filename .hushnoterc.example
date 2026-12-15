@@ -76,6 +76,14 @@
 # claude needs `claude auth login` once and sends transcript text only.
 #SUMMARIZER=ollama
 #CLAUDE_MODEL=haiku
+# Hindi-English (Hinglish) meetings: fix the language (auto-detect sometimes guesses Telugu or Urdu) and give
+# Whisper a Latin-script sample so Hindi comes out in Latin letters and English terms stay English. Spell your
+# own product and team names in WHISPER_PROMPT_EXTRA. Compare settings on a real recording with
+# scripts/asr-compare.sh.
+#WHISPER_LANGUAGE=hi
+#WHISPER_PROMPT=hinglish
+#WHISPER_PROMPT_EXTRA="IndiaMART, BuyLead, MCAT"
+
 # Live transcription: cut and transcribe a chunk every N minutes while the meeting is still going, at low
 # priority, so the notes are ready minutes (not an hour) after it ends. 0 turns it off.
 #CHUNK_MINUTES=10

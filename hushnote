@@ -856,13 +856,13 @@ full_workflow() {
             echo ""
         else
             # Delete untrimmed MP3 unless --keep-untrimmed
-            if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ -n "$mp3_file" ] && [ -f "$mp3_file" ]; then
+            if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ -n "$mp3_file" ] && [ -f "$mp3_file" ] && [ "$trimmed_file" != "$mp3_file" ]; then
                 if [ "$keep_untrimmed" = false ]; then
                     rm "$mp3_file" && log_info "Deleted untrimmed: $mp3_file (use --keep-untrimmed to keep)"
                 fi
             fi
             # Delete trimmed MP3 if --keep-trimmed is false
-            if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ]; then
+            if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ "$trimmed_file" != "$mp3_file" ]; then
                 if [ "$keep_trimmed" = false ]; then
                     rm "$trimmed_file" && log_info "Deleted trimmed audio: $trimmed_file"
                 fi
@@ -1971,12 +1971,12 @@ main() {
                         [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && rm "$trimmed_file" && log_success "Deleted: $trimmed_file"
                         audio_file="(deleted)"
                     else
-                        if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ -n "$mp3_file" ] && [ -f "$mp3_file" ]; then
+                        if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ -n "$mp3_file" ] && [ -f "$mp3_file" ] && [ "$trimmed_file" != "$mp3_file" ]; then
                             if [ "$keep_untrimmed" = false ]; then
                                 rm "$mp3_file" && log_info "Deleted untrimmed: $mp3_file"
                             fi
                         fi
-                        if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ "$keep_trimmed" = false ]; then
+                        if [ -n "$trimmed_file" ] && [ -f "$trimmed_file" ] && [ "$trimmed_file" != "$mp3_file" ] && [ "$keep_trimmed" = false ]; then
                             rm "$trimmed_file" && log_info "Deleted trimmed audio: $trimmed_file"
                         fi
                     fi

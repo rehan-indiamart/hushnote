@@ -206,19 +206,50 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(h.w.state, watch.IDLE)  # free to notice the next call
         self.assertIn(("Meeting notes ready", "/notes/meeting_summary.md"), h.notifier.infos)
 
-    def test_keep_recording_asks_once(self):
-        h = Harness({"Call detected: record it?": ["record"], "Call ended": ["keep"]})
+    def call_ended(self, answers):
+        h = Harness({"Call detected: record it?": ["record"], "Call ended": answers})
         h.step(0, MEET)
         h.step(11)
         h.step(1)
         h.step(5, None)
-        h.step(40)
+        h.step(40)  # call over -> asks
+        self.assertEqual(h.notifier.asked[-1][0], "Call ended")
+        return h
+
+    def test_no_answer_stops_after_the_grace_period(self):
+        h = self.call_ended([])
+        h.step(30)
+        self.assertFalse(h.recordings[0].stopping)   # still waiting for an answer
+        h.step(31)
+        self.assertTrue(h.recordings[0].stopping)    # 61 s with no answer: ended by default
+        self.assertTrue(h.notifier.asked and h.w.state == watch.IDLE)
+
+    def test_dismissing_the_prompt_also_stops(self):
+        h = self.call_ended([""])
         h.step(1)
-        for _ in range(10):
-            h.step(10)
-        asked = [t for t, *_ in h.notifier.asked]
-        self.assertEqual(asked.count("Call ended"), 1)
+        self.assertTrue(h.recordings[0].stopping)
+
+    def test_keep_recording_continues_and_asks_again_later(self):
+        h = self.call_ended(["keep"])
+        h.step(1)
         self.assertFalse(h.recordings[0].stopping)
+        for _ in range(8):   # 14 minutes: quiet
+            h.step(105)
+        self.assertEqual([t for t, *_ in h.notifier.asked].count("Call ended"), 1)
+        self.assertFalse(h.recordings[0].stopping)
+        h.notifier.answers["Call ended"] = []   # this time nobody answers
+        h.step(120)          # past 15 minutes: asks again
+        self.assertEqual([t for t, *_ in h.notifier.asked].count("Call ended"), 2)
+        h.step(61)           # and unanswered, it stops
+        self.assertTrue(h.recordings[0].stopping)
+
+    def test_a_call_that_returns_after_keep_gets_a_fresh_question(self):
+        h = self.call_ended(["keep"])
+        h.step(1)
+        h.step(5, MEET)       # people are back on the call
+        h.step(5, None)
+        h.step(40)            # and it ends again, long before the 15 minutes
+        self.assertEqual([t for t, *_ in h.notifier.asked].count("Call ended"), 2)
 
     def test_auto_stop(self):
         cfg = watch.Config(start_after=10, end_after=30, auto_stop=True)
