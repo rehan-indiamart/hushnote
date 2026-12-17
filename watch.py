@@ -320,6 +320,7 @@ class Watcher:
         self.end_prompt: Optional[Prompt] = None
         self.end_asked_at = 0.0
         self.keep_until = 0.0   # after "Keep recording": no new question before this time
+        self.start_failures = 0  # recordings in a row that died on their own during this call
         self.recording = None
         self.processing: list = []  # stopped recordings still being transcribed and summarised
 
@@ -332,6 +333,8 @@ class Watcher:
         call = self.probe()
         if call:
             self.call, self.last_seen = call, now
+        elif self._call_over(now):
+            self.start_failures = 0  # a new call starts with a clean slate
         self._poll_processing()
 
         if self.state == IDLE:
@@ -382,8 +385,15 @@ class Watcher:
     def _recording(self, now: float) -> None:
         code = self.recording.poll()
         if code is not None:  # the pipeline ended while we were still "recording" (crash, or stopped elsewhere)
+            crashed = code not in (0, 130, 143)  # 130/143: stopped by hand or by shutdown
             self.processing.append(self.recording)
             self._release(now)
+            if crashed and self.start_failures < 1 and self.state == IGNORED:
+                # The call is still on and nothing is being recorded: ask again once (the cause may be
+                # fixed, e.g. a drive that has just been mounted) instead of staying silent for the call.
+                self.start_failures += 1
+                log("recording died on its own while the call is still on; asking again")
+                self.state = IDLE
             self._poll_processing()
             return
         flag = self.cfg.state_dir / "stop.request"  # written by `hushnote watch --stop`

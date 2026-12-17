@@ -163,6 +163,13 @@ record → WAV
        → delete untrimmed MP3 (keep with --keep-untrimmed)
 ```
 
+### Recordings on another drive
+
+If `RECORDINGS_DIR` is on a drive that is not mounted when a meeting starts (a reboot does this), set
+`RECORDINGS_MOUNT=/dev/disk/by-label/data` (or the device path) and `hushnote` mounts it with `udisksctl`, which
+needs no sudo. If it still cannot write there, it saves to `~/.local/share/hushnote/recordings`, logs a warning and
+shows a notification, so the meeting is never lost. The same check covers Whisper's model cache (`HF_HOME`).
+
 ### Hindi-English (Hinglish) meetings
 
 Whisper's language auto-detection can pick the wrong language for mixed Hindi and English speech, and with

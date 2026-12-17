@@ -79,6 +79,30 @@ hn_notify() {
     notify-send --app-name=HushNote --urgency=critical "$1" "$2" >/dev/null 2>&1 || true
 }
 
+# A recordings folder on a drive that did not mount (after a reboot, say) must not cost you a meeting.
+# Try to mount it (RECORDINGS_MOUNT, e.g. /dev/disk/by-label/data, via udisksctl, which needs no sudo);
+# failing that, save to a folder on the main disk and say so. Whisper's model cache (HF_HOME) is checked too.
+ensure_dirs() {
+    local dir="${RECORDINGS_DIR:-./recordings}"
+    if ! { mkdir -p "$dir" && [ -w "$dir" ]; } 2>/dev/null; then
+        if [ -n "${RECORDINGS_MOUNT:-}" ] && command -v udisksctl >/dev/null 2>&1; then
+            hn_log INFO main "recordings folder unavailable, mounting ${RECORDINGS_MOUNT}"
+            udisksctl mount -b "$RECORDINGS_MOUNT" >/dev/null 2>&1 || true
+        fi
+        if ! { mkdir -p "$dir" && [ -w "$dir" ]; } 2>/dev/null; then
+            local fallback="${XDG_DATA_HOME:-$HOME/.local/share}/hushnote/recordings"
+            mkdir -p "$fallback"
+            export RECORDINGS_DIR="$fallback"
+            hn_log WARN main "recordings folder ${dir} is not writable; saving to ${fallback}"
+            hn_notify "HushNote: recordings drive unavailable" "Saving to ${fallback} instead. Mount the drive and move the folder later."
+        fi
+    fi
+    if [ -n "${HF_HOME:-}" ] && ! { mkdir -p "$HF_HOME" && [ -w "$HF_HOME" ]; } 2>/dev/null; then
+        hn_log WARN main "model cache ${HF_HOME} is not writable; using the default cache"
+        unset HF_HOME
+    fi
+}
+
 # Time a pipeline step: hn_step_start; ...; hn_step_perf NAME "extra=fields"
 hn_step_start() { HN_T0=$SECONDS; }
 hn_step_perf() { hn_log PERF "$1" "secs=$(( SECONDS - ${HN_T0:-$SECONDS} )) ${2:-}"; }
@@ -250,6 +274,7 @@ record_meeting() {
         esac
     done
 
+    ensure_dirs
     log_info "Starting meeting recording..."
 
     # Build command arguments
@@ -548,6 +573,7 @@ full_workflow() {
         esac
     done
 
+    ensure_dirs
     if [ "$enable_diarization" = true ]; then
         log_info "Starting full meeting workflow with speaker diarization..."
     else

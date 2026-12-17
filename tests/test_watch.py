@@ -302,6 +302,54 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(h.notifier.urgent, [])
         self.assertIn(("Meeting notes ready", "/notes/x_summary.md"), h.notifier.infos)
 
+    def start_and_die(self, code):
+        h = Harness({"Call detected: record it?": ["record"]})
+        h.step(0, MEET)
+        h.step(11)
+        h.step(1)
+        rec = h.recordings[0]
+        rec.code, rec.handled = code, True
+        rec.summary_path = lambda: ""
+        h.step(1)
+        return h
+
+    def asks(self, h):
+        return [t for t, *_ in h.notifier.asked].count("Call detected: record it?")
+
+    def test_a_recording_that_dies_on_its_own_is_offered_again_once(self):
+        h = self.start_and_die(1)           # e.g. the recordings drive was not mounted
+        self.assertEqual(h.w.state, watch.IDLE)
+        h.step(0)
+        h.step(11)                          # the call is still on: asked again
+        self.assertEqual(self.asks(h), 2)
+        h.step(1)                           # answered: recording again
+        h.recordings[1].code = 1            # and it dies again
+        h.step(1)
+        h.step(11)
+        h.step(11)
+        self.assertEqual(self.asks(h), 2)   # no third question during this call
+        self.assertEqual(h.w.state, watch.IGNORED)
+
+    def test_a_new_call_after_failures_is_offered_normally(self):
+        h = self.start_and_die(1)
+        h.step(0)
+        h.step(11)
+        h.step(1)
+        h.recordings[1].code = 1
+        h.step(1)
+        h.step(5, None)
+        h.step(40)                          # call over
+        h.step(5, watch.Call("chrome", "Next call"))
+        h.step(11)
+        self.assertEqual(self.asks(h), 3)
+
+    def test_a_recording_stopped_by_hand_is_not_offered_again(self):
+        h = self.start_and_die(130)         # Ctrl+C
+        self.assertEqual(h.w.state, watch.IGNORED)
+        for _ in range(5):
+            h.step(11)
+        self.assertEqual(self.asks(h), 1)
+
     def test_next_call_is_noticed_while_the_previous_one_is_still_processing(self):
         h = Harness({"Call detected: record it?": ["record"], "Call ended": ["stop"]})
         h.step(0, MEET)

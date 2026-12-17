@@ -84,6 +84,10 @@
 #WHISPER_PROMPT=hinglish
 #WHISPER_PROMPT_EXTRA="IndiaMART, BuyLead, MCAT"
 
+# Recordings on another drive: if it did not mount (e.g. after a reboot) hushnote mounts it for you with
+# udisksctl (no sudo), and otherwise saves to ~/.local/share/hushnote/recordings and warns you.
+#RECORDINGS_MOUNT=/dev/disk/by-label/data
+
 # Live transcription: cut and transcribe a chunk every N minutes while the meeting is still going, at low
 # priority, so the notes are ready minutes (not an hour) after it ends. 0 turns it off.
 #CHUNK_MINUTES=10
