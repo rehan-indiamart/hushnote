@@ -308,3 +308,23 @@ class HealthTests(unittest.TestCase):
     def test_banner_names_the_spans(self):
         self.assertIn("10:00-25:00", summarize.quality_banner([(600.0, 1500.0)]))
         self.assertEqual(summarize.quality_banner([]), "")
+
+
+class AcceptReconciledTests(unittest.TestCase):
+    BEFORE = "## Summary\nOne (01:00)\n\n## Discussion\n- Point A is long enough to matter here (02:00)\n- Point B too (03:00)\n"
+
+    def test_a_faithful_edit_is_accepted_and_leading_text_dropped(self):
+        after = "# Fri 18 Dec\n" + self.BEFORE + "- From my notes _(from your notes)_\n"
+        out = summarize.accept_reconciled(self.BEFORE, after)
+        self.assertTrue(out.startswith("## Summary"))
+        self.assertIn("from your notes", out)
+
+    def test_a_much_shorter_rewrite_is_rejected(self):
+        self.assertEqual(summarize.accept_reconciled(self.BEFORE, "## Summary\nOne (01:00)"), "")
+
+    def test_lost_citations_are_rejected(self):
+        after = self.BEFORE.replace("(02:00)", "").replace("(03:00)", "") + "padding " * 30
+        self.assertEqual(summarize.accept_reconciled(self.BEFORE, after), "")
+
+    def test_no_heading_is_rejected(self):
+        self.assertEqual(summarize.accept_reconciled(self.BEFORE, "just prose " * 40), "")

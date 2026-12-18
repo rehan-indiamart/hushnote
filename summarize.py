@@ -121,10 +121,11 @@ Rules:
 - Add a point from the user's own notes only when it relates to this meeting and the notes do not already cover it. \
 End such a point with _(from your notes)_. Put it in the section where it fits (Discussion, Decisions or Action Items).
 - If the user's notes contradict a point, keep the point and append (conflicts with your notes).
-- Where the user's notes spell a person, company or product differently from the notes, use the user's spelling everywhere.
+- The transcript can mishear names. Where the user's notes name a person, company or product that the meeting notes
+  spell or hear differently (including a company name heard as a different word), use the user's name everywhere.
 - Use the user's notes to give full names, but list someone under Participants only if the notes below say they took part.
 - A daily note covers the whole day: ignore anything about other meetings. Do not invent anything.
-- Return only the final notes.
+- Return only the final notes, starting with the "## Summary" heading: no title, date or other text from the user's notes.
 
 Meeting notes:
 {draft}
@@ -176,6 +177,24 @@ def transcript_health(segments, window: float = 300.0, min_run: float = 600.0):
         else:
             i += 1
     return runs
+
+
+def accept_reconciled(before: str, after: str) -> str:
+    """The notes-step output if it kept what it was given, else '' (a small model sometimes rewrites too much).
+
+    Anything before the first "## " heading is dropped. The result must keep at least 80% of the length and
+    nine in ten of the (mm:ss) citations of the notes it started from.
+    """
+    m = re.search(r"^## ", after, re.MULTILINE)
+    if not m:
+        return ""
+    after = after[m.start():].strip()
+    if len(after) < 0.8 * len(before.strip()):
+        return ""
+    cites = set(CITE_RE.findall(before))
+    if cites and len(cites & set(CITE_RE.findall(after))) < 0.9 * len(cites):
+        return ""
+    return after
 
 
 def quality_banner(runs) -> str:
@@ -471,8 +490,12 @@ def summarize_claude(
                 RECONCILE_PROMPT.format(meta=meta_block(title), user_line=user_line,
                                         draft=result["summary"], user_notes=notes.strip()),
                 model, claude_bin))
-            if merged:
-                result["summary"] = drop_empty_sections(merged)
+            kept = accept_reconciled(result["summary"], merged)
+            if kept:
+                result["summary"] = drop_empty_sections(kept)
+            else:
+                print("Warning: the notes step dropped content, keeping the notes without it.", file=sys.stderr)
+                log_event("WARN", "notes step output rejected (dropped content), reviewed notes kept")
         except RuntimeError as e:
             print(f"Warning: could not check against your notes, keeping the notes as they are. {e}", file=sys.stderr)
             log_event("WARN", f"notes pass failed, notes kept: {e}")
