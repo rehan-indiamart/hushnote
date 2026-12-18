@@ -24,7 +24,12 @@ mode = os.environ.get("FAKE_MODE", "ok")
 if mode == "auth":
     print(json.dumps({"is_error": True, "result": "Failed to authenticate: OAuth session expired"}))
     sys.exit(1)
-if "reviewing a draft" in prompt:
+if "the user's own notes" in prompt and "Meeting notes:" in prompt:
+    if mode == "notes_fail":
+        print(json.dumps({"is_error": True, "result": "overloaded"}))
+        sys.exit(1)
+    text = "## Summary\\nRECONCILED (31:00)"
+elif "reviewing a draft" in prompt:
     if mode == "review_fail":
         print(json.dumps({"is_error": True, "result": "overloaded"}))
         sys.exit(1)
@@ -75,20 +80,67 @@ class SummarizeTests(unittest.TestCase):
 
     def test_two_passes_and_review_gets_excerpts_not_whole_transcript(self):
         txt = make_meeting(self.tmp)
-        proc, out = self.run_cli(txt, "--notes", str(self._notes("ship friday")), "--title", "Release sync")
+        proc, out = self.run_cli(txt, "--title", "Release sync")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("FINAL", out.read_text())
         draft_prompt, review_prompt = self.prompts()
-        # draft: timestamped, filler removed, notes and title included
+        # draft: timestamped, filler removed, title included
         self.assertIn("[31:00]", draft_prompt)
         self.assertNotIn("um line", draft_prompt)
-        self.assertIn("ship friday", draft_prompt)
         self.assertIn("Release sync", draft_prompt)
         # review: only lines near the cited times (31:00 and 00:10), not the full hour
         self.assertIn("[31:00]", review_prompt)
         self.assertIn("[00:00]", review_prompt)
         self.assertNotIn("[45:00]", review_prompt)
         self.assertLess(len(review_prompt), len(draft_prompt))
+
+    def test_user_notes_come_last_and_never_reach_the_draft_or_review(self):
+        txt = make_meeting(self.tmp)
+        proc, out = self.run_cli(txt, "--notes", str(self._notes("ship friday")))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        draft_prompt, review_prompt, notes_prompt = self.prompts()
+        self.assertNotIn("ship friday", draft_prompt)
+        self.assertNotIn("ship friday", review_prompt)
+        self.assertIn("ship friday", notes_prompt)
+        self.assertIn("FINAL", notes_prompt)               # it edits the reviewed notes, not the draft
+        self.assertIn("from your notes", notes_prompt)
+        self.assertIn("RECONCILED", out.read_text())
+
+    def test_user_name_is_passed_to_the_notes_step(self):
+        txt = make_meeting(self.tmp)
+        os.environ["HUSHNOTE_USER_NAME"] = "Asha"
+        try:
+            proc, _ = self.run_cli(txt, "--notes", str(self._notes("call vendor")))
+        finally:
+            os.environ.pop("HUSHNOTE_USER_NAME", None)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("written by Asha", self.prompts()[-1])
+
+    def test_notes_step_failure_keeps_the_reviewed_notes(self):
+        txt = make_meeting(self.tmp)
+        proc, out = self.run_cli(txt, "--notes", str(self._notes("ship friday")), mode="notes_fail")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("FINAL", out.read_text())
+        self.assertIn("keeping the notes as they are", proc.stderr)
+
+    def test_poor_transcript_gets_a_banner(self):
+        txt = self.tmp / "meeting_1.txt"
+        txt.write_text("text")
+        segs = [{"start": i * 20.0, "end": i * 20.0 + 19, "text": "ठीक है ये बात ठीक है"} for i in range(150)]
+        (self.tmp / "meeting_1.segments.json").write_text(json.dumps({"segments": segs}))
+        proc, out = self.run_cli(txt)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Transcript quality", out.read_text())
+        self.assertIn("00:00-49:59", out.read_text())
+
+    def test_good_transcript_has_no_banner(self):
+        txt = self.tmp / "meeting_1.txt"
+        txt.write_text("text")
+        segs = [{"start": i * 10.0, "end": i * 10.0 + 9, "text": "this is a normal sentence of english speech"}
+                for i in range(300)]
+        (self.tmp / "meeting_1.segments.json").write_text(json.dumps({"segments": segs}))
+        proc, out = self.run_cli(txt)
+        self.assertNotIn("Transcript quality", out.read_text())
 
     def make_chunks(self, with_notes=(0, 1)):
         """Three 20-minute chunks over make_meeting's hour of 30 s lines; notes only for `with_notes`."""
@@ -185,12 +237,12 @@ class SummarizeTests(unittest.TestCase):
         mine = self._notes("decide vendor")
         proc, out = self.run_cli(txt, "--notes", str(daily), "--notes", str(mine))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        draft = self.prompts()[0]
-        self.assertIn("[Tue 15 Dec, '26]", draft)
-        self.assertIn("[notes]", draft)
-        self.assertIn("decide vendor", draft)
-        self.assertIn("ignore the rest", draft)
-        self.assertLess(draft.count("x"), 12100)
+        last = self.prompts()[-1]
+        self.assertIn("[Tue 15 Dec, '26]", last)
+        self.assertIn("[notes]", last)
+        self.assertIn("decide vendor", last)
+        self.assertIn("ignore anything about other meetings", last)
+        self.assertLess(last.count("x"), 12100)
 
     def _notes(self, text):
         p = self.tmp / "notes.md"
@@ -230,3 +282,29 @@ class HelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HealthTests(unittest.TestCase):
+    def seg(self, start, text, length=20.0):
+        return {"start": start, "end": start + length, "text": text}
+
+    def test_healthy_speech_is_fine(self):
+        segs = [self.seg(i * 10.0, "this is a normal sentence of english speech here") for i in range(240)]
+        self.assertEqual(summarize.transcript_health(segs), [])
+
+    def test_a_long_devanagari_stretch_is_flagged_but_a_short_one_is_not(self):
+        good = [self.seg(i * 10.0, "this is a normal sentence of english speech here") for i in range(60)]
+        bad = [self.seg(600 + i * 10.0, "यह बात ठीक है ये क्या है") for i in range(90)]
+        flagged = summarize.transcript_health(good + bad)
+        self.assertEqual(flagged, [(600.0, 1510.0)])
+        short = [self.seg(600 + i * 10.0, "यह बात ठीक है ये क्या है") for i in range(20)]
+        self.assertEqual(summarize.transcript_health(good + short), [])
+
+    def test_long_near_silence_is_flagged(self):
+        segs = [self.seg(i * 10.0, "ok") for i in range(0, 130, 10)] + [
+            self.seg(1300 + i * 5.0, "this is a normal sentence of english speech here") for i in range(100)]
+        self.assertEqual(summarize.transcript_health(segs)[0][0], 0.0)
+
+    def test_banner_names_the_spans(self):
+        self.assertIn("10:00-25:00", summarize.quality_banner([(600.0, 1500.0)]))
+        self.assertEqual(summarize.quality_banner([]), "")

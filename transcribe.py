@@ -106,6 +106,8 @@ def transcribe_audio(
             kwargs["vad_filter"] = True
         if language:
             kwargs["language"] = language
+        if (os.environ.get("WHISPER_CONDITION_PREV") or "1").lower() in ("0", "false", "no", "off"):
+            kwargs["condition_on_previous_text"] = False  # stops one bad stretch from steering the rest
         prompt = asr_prompt.build(os.environ)  # e.g. a Hinglish sample, so Hindi comes out in Latin letters
         if prompt:
             kwargs["initial_prompt"] = prompt

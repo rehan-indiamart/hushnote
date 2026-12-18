@@ -19,7 +19,7 @@ echo "Clip: ${LEN}s from ${START}s of $(basename "$AUDIO"), model $MODEL"
 run() {  # run LABEL LANGUAGE PROMPT
     local label="$1" lang="$2" prompt="$3" args=() t0=$SECONDS
     [ -n "$lang" ] && args=(-l "$lang")
-    WHISPER_PROMPT="$prompt" "$PY" "$DIR/transcribe.py" "$TMP/clip.wav" -m "$MODEL" "${args[@]}" -o "$TMP/out.txt" >/dev/null 2>&1 || true
+    WHISPER_PROMPT="$prompt" WHISPER_PROMPT_EXTRA="${3:+$WHISPER_PROMPT_EXTRA}" "$PY" "$DIR/transcribe.py" "$TMP/clip.wav" -m "$MODEL" "${args[@]}" -o "$TMP/out.txt" >/dev/null 2>&1 || true
     echo; echo "=== $label  ($(( SECONDS - t0 ))s) ==="
     head -c 900 "$TMP/out.txt" 2>/dev/null || echo "(failed)"; echo
     rm -f "$TMP/out.txt"

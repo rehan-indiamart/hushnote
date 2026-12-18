@@ -13,7 +13,7 @@ HushNote is a local-only, offline-capable voice transcription and meeting summar
 - **✂️ Silent Tail Trimming**: Automatically detects and removes silent tails from recordings (e.g. when you forget to stop recording) using binary search — fast regardless of file length
 - **👥 Speaker Diarization**: Identify who spoke when with interactive speaker labeling
 - **🤖 AI Summarization**: Generate structured meeting notes using Ollama — summary, discussion points, decisions, and action items (only when genuinely present)
-- **🧠 Claude Summarizer (optional)**: Draft with timestamp citations, then a review pass that drops banter and unsupported points; steered by your own notes and the meeting title
+- **🧠 Claude Summarizer (optional)**: Draft with timestamp citations, a review pass that drops banter and unsupported points, then a last check against your own notes
 - **📞 Call Watcher (optional)**: Notices Zoom, Teams, Slack huddles and Google Meet calls and asks before recording; runs as a login service
 - **📋 Status & Catchup**: See which recordings are pending, partially processed, or complete; automatically process any that got missed
 - **🔗 Post-Summary Hook**: Run any script after summarization completes — upload to Outline, Notion, a webhook, or anything else
@@ -172,18 +172,27 @@ shows a notification, so the meeting is never lost. The same check covers Whispe
 
 ### Hindi-English (Hinglish) meetings
 
-Whisper's language auto-detection can pick the wrong language for mixed Hindi and English speech, and with
-`hi` it writes English terms as mangled Devanagari. What helps, in order of effect:
+Settings measured on real recordings of mixed Hindi and English meetings (Whisper `small`, CPU):
 
 ```
-WHISPER_LANGUAGE=hi                  # fix the language instead of auto-detecting it (per chunk, too)
+WHISPER_LANGUAGE=en                  # not hi: see below
 WHISPER_PROMPT=hinglish              # Latin-script sample: Hindi comes out in Latin letters, English stays English
 WHISPER_PROMPT_EXTRA="IndiaMART, LMS, PNS"   # your own names and terms, spelled the way you want them
 ```
 
-Run `scripts/asr-compare.sh meeting.mp3 600 90` to see auto, Hindi, English and the prompted variants side by
-side on the same 90 seconds of a real recording, and keep the best. A larger model (`WHISPER_MODEL=medium`) is
-more accurate for Hindi but roughly twice as slow on a CPU, which live transcription cannot keep up with.
+- **Forcing `hi` is a trap.** With `small` it drifted into Devanagari garble after about ten minutes, and with the prompt
+  it sometimes echoed the prompt and dropped the speech altogether (a 39 minute English-heavy call came out as 1,500
+  words instead of 6,100). It was also about 7 times slower, because Devanagari costs many more tokens.
+- **Auto-detect** guesses per chunk, so one chunk can come out in Devanagari and the next in Latin letters.
+- **`en` plus the prompt** kept Hindi in Latin letters with about 75% more content than plain `en`, which skips the Hindi.
+- If the prompt ever leaks into the transcript (a repeated sample sentence), shorten it with your own text in `WHISPER_PROMPT`.
+- `WHISPER_CONDITION_PREV=0` stops one bad stretch from steering the following text, if you see drift.
+
+Run `scripts/asr-compare.sh meeting.mp3 600 90` to see the variants side by side on the same 90 seconds of a real
+recording. A larger model (`WHISPER_MODEL=medium`) is more accurate for Hindi but roughly twice as slow on a CPU.
+
+When a recording transcribes badly anyway (Devanagari or almost no words for ten minutes or more), the note starts with a
+warning naming those stretches, and a notification says so.
 
 ### Live transcription (chunked)
 
@@ -262,8 +271,11 @@ It makes two calls:
 2. **Review.** The draft plus only the cited excerpts go back for editing: banter, repeats and unsupported claims are removed,
    action items need a clear commitment, and shaky points are marked `(unclear)`.
 
-Put your own notes in `notes.md` inside the meeting folder before summarizing; they are treated as what mattered most.
-With an Obsidian vault configured (below), the meeting day's daily note is read too.
+3. **Your notes, last.** If you wrote notes (`notes.md` in the meeting folder, or the day's Obsidian daily note), a final call
+   checks the reviewed notes against them: points only you wrote are added and tagged _(from your notes)_, contradictions
+   are flagged, and names are spelled the way you spell them. The draft and the review never see your notes, so a poor
+   transcript shows up as missing detail instead of being papered over. Set `HUSHNOTE_USER_NAME` so "me" in your notes
+   is attributed to you.
 The call runs with no tools, no MCP servers and no skills loaded, so the token cost is the transcript plus a short prompt.
 Token counts and cost for each call are printed to stderr.
 

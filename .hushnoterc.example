@@ -76,13 +76,17 @@
 # claude needs `claude auth login` once and sends transcript text only.
 #SUMMARIZER=ollama
 #CLAUDE_MODEL=haiku
-# Hindi-English (Hinglish) meetings: fix the language (auto-detect sometimes guesses Telugu or Urdu) and give
-# Whisper a Latin-script sample so Hindi comes out in Latin letters and English terms stay English. Spell your
-# own product and team names in WHISPER_PROMPT_EXTRA. Compare settings on a real recording with
-# scripts/asr-compare.sh.
-#WHISPER_LANGUAGE=hi
+# Hindi-English (Hinglish) meetings, measured on real recordings: keep the language "en" and give Whisper a
+# Latin-script sample, so Hindi comes out in Latin letters and English stays English. Do NOT force "hi": with the
+# small model it turned into Devanagari garble (or dropped speech) and was ~7x slower. Spell your own product
+# and team names in WHISPER_PROMPT_EXTRA. Compare settings on a real recording with scripts/asr-compare.sh.
+#WHISPER_LANGUAGE=en
 #WHISPER_PROMPT=hinglish
 #WHISPER_PROMPT_EXTRA="IndiaMART, BuyLead, MCAT"
+#WHISPER_CONDITION_PREV=1   # 0 stops one bad stretch from steering the text that follows
+
+# Your name, so "me" in your own notes is attributed to you in the meeting notes.
+#HUSHNOTE_USER_NAME=
 
 # Recordings on another drive: if it did not mount (e.g. after a reboot) hushnote mounts it for you with
 # udisksctl (no sudo), and otherwise saves to ~/.local/share/hushnote/recordings and warns you.

@@ -70,13 +70,14 @@ CLAUDE_SYSTEM = (
 )
 
 DRAFT_PROMPT = """Write meeting notes from the transcript below.
-{meta}{notes_block}
+{meta}
 Rules:
 - Ignore small talk, greetings, jokes, audio or connection trouble, scheduling chatter and anything unrelated to the meeting's purpose.
 - Be specific. Prefer names, numbers and concrete outcomes over generic phrasing.
 - Never write a section only to say it is empty: omit it instead.
 - Only list an action item if someone clearly committed to it. Include owner and deadline when stated.
-- The user's own notes (if any) mark what mattered to them: cover those points first.
+- Speakers are not labelled: attribute something to a person only when the text makes clear who said it.
+- The transcript can mishear names and product words; if unsure of a spelling, keep it as written.
 {cite_rule}{extra_rules}
 Use exactly these sections (omit Decisions or Action Items if there are none):
 ## Summary
@@ -95,7 +96,7 @@ Transcript:
 """
 
 REVIEW_PROMPT = """You are reviewing a draft of meeting notes. Edit it and return the final notes.
-{meta}{notes_block}
+{meta}
 Edit rules:
 - Remove banter, greetings, tooling or connection chatter, repeated points and anything off-topic.
 - Remove or correct any claim that the source excerpts do not support. Do not add new topics.
@@ -111,6 +112,78 @@ Draft:
 Source {source_label}:
 {source}
 """
+
+RECONCILE_PROMPT = """Below are meeting notes written from a transcript, and the user's own notes. \
+Return the final notes. The transcript can be incomplete or mishear names, so the user's notes fill gaps.
+{meta}{user_line}
+Rules:
+- Keep the same sections, bullets and (mm:ss) citations. Do not drop or rewrite points that come from the transcript.
+- Add a point from the user's own notes only when it relates to this meeting and the notes do not already cover it. \
+End such a point with _(from your notes)_. Put it in the section where it fits (Discussion, Decisions or Action Items).
+- If the user's notes contradict a point, keep the point and append (conflicts with your notes).
+- Where the user's notes spell a person, company or product differently from the notes, use the user's spelling everywhere.
+- Use the user's notes to give full names, but list someone under Participants only if the notes below say they took part.
+- A daily note covers the whole day: ignore anything about other meetings. Do not invent anything.
+- Return only the final notes.
+
+Meeting notes:
+{draft}
+
+<notes>
+{user_notes}
+</notes>
+"""
+
+QUALITY_BANNER = (
+    "> [!warning] Transcript quality\n"
+    "> The recording was transcribed poorly for {spans}. Notes for those parts are missing or unreliable.\n\n")
+
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+
+def transcript_health(segments, window: float = 300.0, min_run: float = 600.0):
+    """Stretches of the recording that transcribed badly, as [(start_s, end_s)].
+
+    A window is weak when it holds almost no words or most of its segments come out as Devanagari
+    (what Whisper does to Hinglish when it drifts). Only runs of at least `min_run` seconds count, so a
+    short pause or break is not flagged.
+    """
+    if not segments:
+        return []
+    end = max(float(s.get("end", s["start"])) for s in segments)
+    weak = []
+    w = 0.0
+    while w < end:
+        part = [s for s in segments if w <= float(s["start"]) < w + window]
+        words = sum(len(str(s["text"]).split()) for s in part)
+        dev = sum(1 for s in part if DEVANAGARI_RE.search(str(s["text"])))
+        span = min(window, end - w)
+        # Only a window that is almost silent for its whole length is skipped: a real quiet stretch has
+        # the same signature as a failed one, so require a long run before flagging it.
+        bad = (part and dev / len(part) > 0.3) or words / (span / 60.0) < 15
+        weak.append(bool(bad))
+        w += window
+    runs, i = [], 0
+    while i < len(weak):
+        if weak[i]:
+            j = i
+            while j < len(weak) and weak[j]:
+                j += 1
+            start, stop = i * window, min(j * window, end)
+            if stop - start >= min_run:
+                runs.append((start, stop))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def quality_banner(runs) -> str:
+    if not runs:
+        return ""
+    spans = ", ".join(f"{fmt_ts(a)}-{fmt_ts(b)}" for a, b in runs)
+    return QUALITY_BANNER.format(spans=spans)
+
 
 PARTIAL_RULE = (
     "- The text below mixes condensed notes of earlier parts of the meeting with the raw transcript of "
@@ -281,16 +354,6 @@ def meta_block(title: str) -> str:
     return f"Meeting title: {title}\n" if title else ""
 
 
-def notes_block(notes: str) -> str:
-    if not notes.strip():
-        return ""
-    return (
-        "\nThe user's own notes follow. A daily note covers the whole day, so use only the parts "
-        "that relate to this meeting and ignore the rest.\n"
-        f"<notes>\n{notes.strip()}\n</notes>\n"
-    )
-
-
 def read_notes(paths, limit: int = 12000) -> str:
     """Join note files (labelled by file name), each capped so a huge note cannot blow up the prompt."""
     parts = []
@@ -384,7 +447,6 @@ def summarize_claude(
     draft = _strip_code_fence(run_claude(
         DRAFT_PROMPT.format(
             meta=meta_block(title),
-            notes_block=notes_block(notes),
             cite_rule=CITE_RULE if cited else "",
             extra_rules=extra_rules,
             transcript=transcript,
@@ -392,8 +454,41 @@ def summarize_claude(
         model, claude_bin,
     ))
     result = {"summary": draft, "draft": draft}
-    if not review:
-        return result
+    final = ""
+    if review:
+        final = _review(draft, lines, cited, transcript, title, model, claude_bin)
+        if final:
+            result["summary"] = drop_empty_sections(final)
+
+    # Last step: the user's own notes fill gaps and fix names, after the transcript has had its say
+    if notes.strip():
+        print("Checking against your notes...", file=sys.stderr)
+        try:
+            user = os.environ.get("HUSHNOTE_USER_NAME", "").strip()
+            user_line = (f"The notes are written by {user}, who is in the meeting: first-person items in "
+                         f"the user's notes are {user}'s.\n") if user else ""
+            merged = _strip_code_fence(run_claude(
+                RECONCILE_PROMPT.format(meta=meta_block(title), user_line=user_line,
+                                        draft=result["summary"], user_notes=notes.strip()),
+                model, claude_bin))
+            if merged:
+                result["summary"] = drop_empty_sections(merged)
+        except RuntimeError as e:
+            print(f"Warning: could not check against your notes, keeping the notes as they are. {e}", file=sys.stderr)
+            log_event("WARN", f"notes pass failed, notes kept: {e}")
+
+    runs = transcript_health(segments) if segments else []
+    if runs:
+        spans = ", ".join(f"{fmt_ts(a)}-{fmt_ts(b)}" for a, b in runs)
+        log_event("WARN", f"transcript quality is low for {spans}")
+        if hnlog:
+            hnlog.notify("HushNote: poor transcript", f"Parts of the recording ({spans}) transcribed badly.")
+        result["summary"] = quality_banner(runs) + result["summary"]
+    return result
+
+
+def _review(draft, lines, cited, transcript, title, model, claude_bin) -> str:
+    """The banter / unsupported-claims pass. Returns the edited notes, or '' to keep the draft."""
 
     # Review sees only the cited excerpts when timestamps exist, else the whole transcript.
     source = excerpts_for(draft, lines) if cited else transcript
@@ -406,7 +501,6 @@ def summarize_claude(
         final = _strip_code_fence(run_claude(
             REVIEW_PROMPT.format(
                 meta=meta_block(title),
-                notes_block=notes_block(notes),
                 draft=draft,
                 source_label=label,
                 source=source,
@@ -418,10 +512,8 @@ def summarize_claude(
         log_event("WARN", f"review pass failed, draft kept: {e}")
         if hnlog:
             hnlog.notify("HushNote: review pass failed", "The draft summary was kept without review.")
-        return result
-    if final:
-        result["summary"] = drop_empty_sections(final)
-    return result
+        return ""
+    return final
 
 
 # ---------------------------------------------------------------------------
